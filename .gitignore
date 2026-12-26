@@ -44,3 +44,5 @@ src/dezkvmd/dezkvmd
 hardware/USB_KVM_Switch/apps/internal/icon/2goarray
 /hardware/USB_KVM_Switch/apps/cmd
 /hardware/DezKVM Production/firmware/usbkvm_fw/.vscode
+.DS_Store
+*/.DS_Store
