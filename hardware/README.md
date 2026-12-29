@@ -92,7 +92,7 @@ If you are assembling by hand, use the schematic PDF in `DezKVM PoC/pcb/v8/` as 
 | Chip | Role | Notes |
 |------|------|-------|
 | SL2.1A | USB 2.0 hub | Groups all downstream devices under one USB tree |
-| CH552G | Onboard MCU | Handles ATX control, USB mass-storage switching, UUID service, HDMI power control |
+| CH552G | Onboard MCU | Handles ATX control, USB mass-storage switching, UUID service, status LED |
 | CH340C | USB-to-UART bridge | Bridges the SBC's USB to the CH9329 |
 | CH9329 | UART-to-USB-HID | Emulates keyboard and mouse on the remote side — no driver needed on the controlled PC |
 | CH440G | USB signal switch | Routes the internal USB Type-C port between SBC and remote |
@@ -128,7 +128,7 @@ Once assembled, you will see:
 
 ## Flashing the Onboard CH552G MCU
 
-The CH552G is an 8051-based microcontroller that runs the ATX control, UUID service, and HDMI power management firmware. It is programmed using the Arduino IDE with the **ch55xduino** board support package.
+The CH552G is an 8051-based microcontroller that runs the ATX control, UUID service, and status LED firmware. It is programmed using the Arduino IDE with the **ch55xduino** board support package.
 
 ### Prerequisites
 
@@ -138,7 +138,20 @@ The CH552G is an 8051-based microcontroller that runs the ATX control, UUID serv
    https://raw.githubusercontent.com/DeqingSun/ch55xduino/unreal/package_ch55xduino_mcs51_index.json
    ```
 3. Open **Tools → Board → Boards Manager**, search for `CH55x`, and install the ch55xduino package.
-4. Open the firmware sketch that matches your PCB version from `DezKVM PoC/firmware/`. For v7 or v8 PCBs, use `For v7 PCB/usbkvm_fw/usbkvm_fw.ino`.
+4. Get the firmware sketch [`usbkvm_fw_v2.ino`](DezKVM%20Production/firmware/usbkvm_fw_v2/) from `DezKVM Production/firmware/usbkvm_fw_v2/`. It is the firmware the current `dezkvmd` talks to, and its pin assignments match the **v8** PoC PCB.
+
+> [!WARNING]
+> **v7 and older PCBs:** do not assume v2 works on them. v7 switches the power of the HDMI capture card from the CH552G, and v2 does not drive that pin. The older sketches in `DezKVM PoC/firmware/` use the old serial protocol, which the current `dezkvmd` no longer supports.
+
+### Give each unit its own UUID
+
+The UUID is compiled into the firmware, so **every unit needs a new one before you flash it**. Units with the same UUID cannot be told apart. In the firmware folder, run (on Linux, or Git Bash on Windows):
+
+```bash
+./update_uuid.sh
+```
+
+This writes a new UUID into `kvm_uuid_service.ino`. If you are re-flashing a unit that already has a UUID, put its old one into that file instead, so that `dezkvmd` keeps the settings of that port.
 
 ### First-Time Flash (bootloader mode entry)
 
@@ -147,7 +160,8 @@ The CH552G ships without firmware. To enter its USB bootloader, you must hold do
 1. Open the firmware sketch in Arduino IDE and click **Compile** (the tick/check button). Wait for it to finish — this caches the binary and makes the next step faster.
 2. Set the upload settings under **Tools**:
    - **Clock**: `24MHz (Internal)`
-   - **Upload method**: `USB CODE w/ 148B USB RAM`
+   - **USB Settings**: `Default CDC` (with any "USER CODE" setting the firmware has no serial port)
+   - **Upload method**: `USB`
 3. **Hold down the FLASH button** on the PCB. Do not release it yet.
 4. While still holding FLASH, plug the **host-side USB-C cable** from the PCB into your PC.
 5. Check your device manager (Windows) or `lsusb` (Linux). You should see:
@@ -168,8 +182,10 @@ The CH552G ships without firmware. To enter its USB bootloader, you must hold do
 
 After the first flash is done, the ch55xduino bootloader is triggered automatically via the serial port. Future updates work exactly like any Arduino board:
 
-1. Select the correct COM port / ttyACM device under **Tools → Port**.
-2. Click **Upload**.
+1. If the unit is connected to the host running `dezkvmd`, stop it first (`sudo systemctl stop dezkvmd`), as it keeps the serial port open.
+2. Set the UUID of this unit in `kvm_uuid_service.ino` (see above).
+3. Select the correct COM port / ttyACM device under **Tools → Port**.
+4. Click **Upload**.
 
 No button holding is required.
 
@@ -179,18 +195,21 @@ No button holding is required.
 
 The CH9329 (keyboard/mouse emulator chip) ships with a default baud rate of **9600 bps**, which is too slow for smooth KVM control. You need to change it to **115200 bps** once after first assembly.
 
-> This step requires the `dezkvmd` software to be built. See the main `src/dezkvmd/` directory for build instructions.
+> This step requires `dezkvmd` to be installed or built, see the [dezkvmd README](../src/dezkvmd/README.md). While `dezkvmd` is running you can also do it in the web page, under **Settings → Developer**.
 
 1. Plug the **host-side USB-C** port into your SBC (or any Linux PC).
 2. Take a separate USB power source (a phone charger is fine) and plug it into the **lower USB-C port** on the remote side of the KVM module — the one closer to the HDMI connector. This powers up the CH9329 independently so the configuration can reach it.
-3. On the SBC / Linux machine, run:
+3. On the SBC / Linux machine, stop `dezkvmd` and run the script from its folder:
    ```bash
-   src/dezkvmd/configure_chip.sh
+   sudo systemctl stop dezkvmd
+   cd src/dezkvmd
+   ./configure_chip.sh /dev/ttyUSB0
    ```
-   If the CH340C UART adapter enumerated on a different path than `/dev/ttyUSB0`, edit `src/dezkvmd/config/usbkvm.json` to match before running the script.
+   Replace `/dev/ttyUSB0` if the CH340C UART adapter enumerated on a different path.
 4. Wait for the script to complete without errors.
 5. Unplug the power from the lower USB-C port.
-6. Connect the **remote computer's USB port** to that lower USB-C port — keyboard and mouse should now feel immediate and responsive.
+6. Start `dezkvmd` again (`sudo systemctl start dezkvmd`).
+7. Connect the **remote computer's USB port** to that lower USB-C port — keyboard and mouse should now feel immediate and responsive.
 
 ---
 
@@ -209,7 +228,7 @@ Each DezKVM Port Module contains a **SL2.1A USB 2.0 hub** that groups all of its
 | `/dev/ttyUSB*` (ch341 driver) | CH340C UART bridge — the pipe that carries keyboard/mouse commands to CH9329 |
 | `/dev/ttyACM*` (CDC ACM) | CH552G MCU — ATX control, USB mass-storage switching, UUID queries |
 
-The `dezkvmd` daemon queries `u` (UUID command) on each `ttyACM` device at startup to build a map of **UUID → USB tree → video device + ttyUSB + ttyACM**. This is how it knows which keyboard/mouse pipe belongs to which video stream, even after rebooting or re-plugging modules.
+The `dezkvmd` daemon asks each `ttyACM` device for its UUID to build a map of **UUID → USB tree → video device + ttyUSB + ttyACM**, then controls the CH552G with the framed [protocol v2](DezKVM%20Production/firmware/usbkvm_fw_v2/PROTOCOL.md). This is how it knows which keyboard/mouse pipe belongs to which video stream, even after rebooting or re-plugging modules.
 
 ### Single-port setup
 
@@ -311,6 +330,6 @@ This is a cosmetic and convenience addition — the KVM system is fully function
 | CH552G keeps resetting during first flash | Released FLASH button too early | Unplug USB, hold FLASH again, replug, keep holding until IDE shows "uploading" |
 | No video device appears on SBC | MS2109 module not seated properly, or HDMI source not active | Re-seat the capture module; verify the remote PC has a display output on that HDMI port |
 | Keyboard/mouse is sluggish or drops inputs | CH9329 still running at 9600 bps | Re-run `configure_chip.sh` as described in the CH9329 section above |
-| `dezkvmd` cannot find a module | Module is on a different ttyACM/ttyUSB path | Edit `config/usbkvm.json` to point to the correct device paths |
+| `dezkvmd` cannot find a module, or a port says "Limited" | A part of the module is missing, or it still runs the old firmware | Check the port panel for the missing part, check the cable, and flash `usbkvm_fw_v2`. List the detected parts with `sudo ./dezkvmd -mode=debug -tool=list-usbkvm` (stop the service first) |
 | ATX power/reset commands have no effect | RJ45 cable not connected, or wrong motherboard header wiring | Check the patch cable and verify Dupont wire connections against the motherboard manual |
-| Two modules have the same UUID | UUID was regenerated accidentally | Send command `u` to each ttyACM device individually to read UUIDs; use `z` (debug) to regenerate one if duplicated |
+| Two modules have the same UUID | Both were flashed with the same `kvm_uuid_service.ino` | Run `update_uuid.sh` and re-flash one of them |

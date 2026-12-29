@@ -12,7 +12,7 @@ keyboard, mouse, power buttons and USB drive of every connected computer.
   computers" below.
 - About 2 GB of free space and an internet connection for the build.
 - Port units with the firmware
-  [`usbkvm_fw_v2`](../firmware/Production/usbkvm_fw_v2). The older `usbkvm_fw`
+  [`usbkvm_fw_v2`](../../hardware/DezKVM%20Production/firmware/usbkvm_fw_v2). The older `usbkvm_fw`
   speaks another protocol and does not work with this version.
 
 ## Supported platforms
@@ -71,13 +71,13 @@ The second to last command removes a Go that was installed there before. Any
 version from 1.25 on will do, 1.26.2 is the one on the test board.
 
 **3. Get the source.** The repository also holds 3D models and circuit boards.
-This only unpacks the folder `dezkvmd`:
+This only unpacks the folder `src/dezkvmd`:
 
 ```bash
-git clone --depth 1 --sparse https://git.imuslab.com/TC/RemdesKVM.git
-cd RemdesKVM
-git sparse-checkout set dezkvmd
-cd dezkvmd
+git clone --depth 1 --sparse https://github.com/tobychui/DezKVM.git
+cd DezKVM
+git sparse-checkout set src/dezkvmd
+cd src/dezkvmd
 ```
 
 dezkvmd runs from this folder and keeps its settings here, so put it where it can

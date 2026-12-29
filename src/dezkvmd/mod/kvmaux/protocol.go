@@ -4,7 +4,7 @@ package kvmaux
 	protocol.go
 
 	Framing for the AUX MCU protocol v2. See
-	firmware/Production/usbkvm_fw_v2/PROTOCOL.md for the full description.
+	hardware/DezKVM Production/firmware/usbkvm_fw_v2/PROTOCOL.md for the full description.
 
 	Frame: 0xA5 LEN CMD SEQ PAYLOAD CRC8
 	LEN covers CMD + SEQ + PAYLOAD, CRC8 (poly 0x07, init 0x00) covers LEN..PAYLOAD
