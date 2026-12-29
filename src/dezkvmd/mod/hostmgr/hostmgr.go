@@ -16,12 +16,9 @@ package hostmgr
 
 import (
 	"encoding/json"
-	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -37,8 +34,11 @@ import (
 
 // Options configures the host manager.
 type Options struct {
-	// ValidatePassword checks the admin password for power actions.
-	ValidatePassword func(password string) (bool, error)
+	// ConfirmPassword checks the password of the user who sent the request,
+	// for power actions. Its error is shown to the user.
+	ConfirmPassword func(r *http.Request, password string) error
+	// Power restarts the host ("reboot") or shuts it down ("shutdown").
+	Power func(action string) error
 }
 
 // Manager serves the maintenance mode APIs.
@@ -49,28 +49,19 @@ type Manager struct {
 
 	startOnce sync.Once
 
-	authMu sync.Mutex // serialises password checks (brute force delay)
-
 	powerMu    sync.Mutex
 	powerError string // last failed power action, reported in the summary
 	powerAt    time.Time
 
-	// Swappable in tests, so they can never reboot the machine
-	runCommand func(name string, args ...string) ([]byte, error)
-	isRoot     func() bool
-	powerDelay time.Duration
+	powerDelay time.Duration // 0 in tests
 }
 
 // New creates a host manager. Call Start to begin sampling.
 func New(opt Options) *Manager {
 	return &Manager{
-		opt:   opt,
-		net:   &netSampler{},
-		procs: &procSampler{},
-		runCommand: func(name string, args ...string) ([]byte, error) {
-			return exec.Command(name, args...).CombinedOutput()
-		},
-		isRoot:     func() bool { return os.Geteuid() == 0 },
+		opt:        opt,
+		net:        &netSampler{},
+		procs:      &procSampler{},
 		powerDelay: 1500 * time.Millisecond,
 	}
 }
@@ -321,22 +312,13 @@ func (m *Manager) HandlePower(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	command, err := powerCommand(req.Action)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if req.Action != "reboot" && req.Action != "shutdown" {
+		http.Error(w, "unknown action, expected reboot or shutdown", http.StatusBadRequest)
 		return
 	}
-	if !m.checkPassword(req.Password) {
-		log.Printf("Maintenance: rejected host %s from %s (wrong password)\n", req.Action, r.RemoteAddr)
-		http.Error(w, "Incorrect password", http.StatusForbidden)
-		return
-	}
-	if runtime.GOOS != "linux" {
-		http.Error(w, "Power actions are only supported on Linux", http.StatusNotImplemented)
-		return
-	}
-	if !m.isRoot() {
-		http.Error(w, "dezkvmd must run as root to "+req.Action+" the host", http.StatusForbidden)
+	if err := m.opt.ConfirmPassword(r, req.Password); err != nil {
+		log.Printf("Maintenance: rejected host %s from %s: %v\n", req.Action, r.RemoteAddr, err)
+		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
 
@@ -355,49 +337,11 @@ func (m *Manager) HandlePower(w http.ResponseWriter, r *http.Request) {
 	// dezkvmd (gracefully, via SIGTERM).
 	go func() {
 		time.Sleep(m.powerDelay)
-		out, err := m.runCommand(command[0], command[1:]...)
-		if err != nil {
-			msg := fmt.Sprintf("%s failed: %v %s", strings.Join(command, " "), err, strings.TrimSpace(string(out)))
-			log.Println("Maintenance:", msg)
+		if err := m.opt.Power(req.Action); err != nil {
+			log.Println("Maintenance:", err)
 			m.powerMu.Lock()
-			m.powerError = msg
+			m.powerError = err.Error()
 			m.powerMu.Unlock()
 		}
 	}()
-}
-
-// powerCommand maps an action to the command that performs it.
-func powerCommand(action string) ([]string, error) {
-	_, err := exec.LookPath("systemctl")
-	hasSystemctl := err == nil
-	switch action {
-	case "reboot":
-		if hasSystemctl {
-			return []string{"systemctl", "reboot"}, nil
-		}
-		return []string{"shutdown", "-r", "now"}, nil
-	case "shutdown":
-		if hasSystemctl {
-			return []string{"systemctl", "poweroff"}, nil
-		}
-		return []string{"shutdown", "-h", "now"}, nil
-	}
-	return nil, errors.New("unknown action, expected reboot or shutdown")
-}
-
-// checkPassword validates the admin password. Failures are slowed down and
-// serialised so the endpoint cannot be used to guess the password quickly.
-func (m *Manager) checkPassword(password string) bool {
-	m.authMu.Lock()
-	defer m.authMu.Unlock()
-	if m.opt.ValidatePassword == nil || password == "" {
-		time.Sleep(time.Second)
-		return false
-	}
-	ok, err := m.opt.ValidatePassword(password)
-	if err != nil || !ok {
-		time.Sleep(time.Second)
-		return false
-	}
-	return true
 }

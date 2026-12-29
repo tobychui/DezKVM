@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -10,37 +11,40 @@ import (
 	"os"
 	"time"
 
-	"github.com/google/uuid"
-	"imuslab.com/dezkvm/dezkvmd/mod/kvmhid"
+	"imuslab.com/dezkvm/dezkvmd/mod/db"
+	"imuslab.com/dezkvm/dezkvmd/mod/roothelper"
 )
 
 const (
 	DEFAULT_DEV_MODE = true
 	CONFIG_PATH      = "./config"
-	USB_KVM_CFG_PATH = CONFIG_PATH + "/usbkvm.json"
-	UUID_FILE        = CONFIG_PATH + "/uuid.cfg"
-	DB_FILE_PATH     = CONFIG_PATH + "/sys.db"
+	DB_FILE_PATH     = CONFIG_PATH + "/dezkvm.db"
 	ISO_STORE_PATH   = "./isostore"
 	THUMB_CACHE_PATH = "./thumb"
+	MOUNT_PATH       = "./mnt"
+
+	machineFileName   = "machine.json"
+	MACHINE_FILE_PATH = CONFIG_PATH + "/" + machineFileName
 )
 
 var (
-	nodeUUID   = "00000000-0000-0000-0000-000000000000"
-	developent = flag.Bool("dev", DEFAULT_DEV_MODE, "Enable development mode with local static files")
-	mode       = flag.String("mode", "ipkvm", "Mode of operation: usbkvm, ipkvm or debug")
+	developent = flag.Bool("dev", DEFAULT_DEV_MODE, "Serve the web page from ./www instead of the copy inside the program")
+	mode       = flag.String("mode", "ipkvm", "Mode of operation: ipkvm, helper, setpw, cfgchip, updateprop, getchipcfg or debug")
 	tool       = flag.String("tool", "", "Run debug tool, must be used with -mode=debug")
+	webPort    = flag.Int("port", 0, "HTTPS port, wins over the port in the host settings")
+	userName   = flag.String("user", "", "User whose password -mode=setpw sets, the first admin if empty")
+	chipDevice = flag.String("device", "/dev/ttyUSB0", "Serial device of the keyboard chip for cfgchip, updateprop and getchipcfg")
+	chipBaud   = flag.Int("baud", 0, "Baud rate the keyboard chip runs at now (default 9600 for cfgchip, 115200 otherwise)")
 )
 
 /* Web Server Static Files */
 //go:embed www
 var embeddedFiles embed.FS
-var webfs http.FileSystem
+var webfs http.FileSystem = http.Dir("./www")
 
-func init() {
-	// Initiate the web server static files
-	if *developent {
-		webfs = http.Dir("./www")
-	} else {
+func main() {
+	flag.Parse()
+	if !*developent {
 		// Embed the ./www folder and trim the prefix
 		subFS, err := fs.Sub(embeddedFiles, "www")
 		if err != nil {
@@ -48,116 +52,64 @@ func init() {
 		}
 		webfs = http.FS(subFS)
 	}
-
-	// Initiate the config folder if not exists
-	err := os.MkdirAll("./config", 0755)
-	if err != nil {
-		log.Fatal("Failed to create config folder:", err)
-	}
-
-}
-
-func main() {
-	flag.Parse()
-
-	//Generate the node uuid if not set
-	if _, err := os.Stat(UUID_FILE); os.IsNotExist(err) {
-		newUUID := uuid.NewString()
-		err = os.WriteFile(UUID_FILE, []byte(newUUID), 0644)
-		if err != nil {
-			log.Fatal("Failed to write UUID to file:", err)
+	if *mode == "helper" {
+		// Does what needs root for a service that runs without it
+		if err := roothelper.Serve(MOUNT_PATH); err != nil {
+			log.Fatal(err)
 		}
+		return
+	}
+	if err := os.MkdirAll(CONFIG_PATH, 0750); err != nil {
+		log.Fatal("Failed to create config folder: ", err)
 	}
 
-	uuidBytes, err := os.ReadFile(UUID_FILE)
-	if err != nil {
-		log.Fatal("Failed to read UUID from file:", err)
-	}
-	nodeUUID = string(uuidBytes)
-
+	var err error
 	switch *mode {
-	case "cfgchip":
-		//Load config file or create default one
-		kvmCfg, err := loadUsbKvmConfig()
-		if err != nil {
-			log.Fatal("Failed to load or create USB KVM config:", err)
-		}
-
-		//Override the baudrate to 9600 for chip configuration
-		kvmCfg.USBKVMBaudrate = 9600
-
-		err = SetupHIDCommunication(kvmCfg)
-		if err != nil {
-			log.Fatal(err)
-		}
-
-	case "getchipcfg":
-		//Get and print the current chip configuration
-		kvmCfg, err := loadUsbKvmConfig()
-		if err != nil {
-			log.Fatal("Failed to load or create USB KVM config:", err)
-		}
-		// Initiate the HID controller
-		usbKVM = kvmhid.NewHIDController(&kvmhid.Config{
-			PortName:          kvmCfg.USBKVMDevicePath,
-			BaudRate:          kvmCfg.USBKVMBaudrate,
-			ScrollSensitivity: 0x01, // Set mouse scroll sensitivity
-		})
-
-		//Start the HID controller
-		err = usbKVM.Connect()
-		if err != nil {
-			log.Fatal(err)
-		}
-		for i := 0; i < 3; i++ {
-			time.Sleep(1 * time.Second)
-			cfgData, err := usbKVM.GetChipCurrentConfiguration()
-			if err == nil {
-				fmt.Printf("Current Chip Configuration: %x\n", cfgData)
-				break
-			} else {
-				log.Printf("Attempt %d: Failed to get chip configuration: %v\n", i+1, err)
-			}
-		}
-
-		usbKVM.Close()
 	case "ipkvm":
-		//Check runtime dependencies
-		err := run_dependency_precheck()
-		if err != nil {
-			log.Fatal(err)
+		if err = run_dependency_precheck(); err == nil && startAfterReset() {
+			err = runService()
 		}
-
-		//Start IP-KVM mode
-		err = init_ipkvm_mode()
-		if err != nil {
-			log.Fatal(err)
-		}
-	case "debug":
-		// Run a debug tool selected with the -tool flag
-		err := handle_debug_tool()
-		if err != nil {
-			log.Fatal(err)
+		if errors.Is(err, errRestart) {
+			err = startAgain()
 		}
 	case "setpw":
-		// Set system access password interactively
-		err := init_auth_manager()
-		if err != nil {
-			log.Fatal("Failed to initialize Auth Manager:", err)
-		}
-		var pw string
-		fmt.Print("Enter new password: ")
-		_, err = fmt.Scanln(&pw)
-		if err != nil {
-			log.Fatal("Failed to read password:", err)
-		}
-		err = authManager.SetPassword(pw)
-		if err != nil {
-			log.Fatal("Failed to set password:", err)
-		}
-		fmt.Println("Password set successfully.")
-		authManager.Close()
+		err = setPasswordMode()
+	case "cfgchip":
+		err = configureChip(*chipDevice, *chipBaud)
+	case "updateprop":
+		err = updateChipProperties(*chipDevice, *chipBaud)
+	case "getchipcfg":
+		err = printChipConfiguration(*chipDevice, *chipBaud)
+	case "debug":
+		err = handle_debug_tool()
 	default:
-		log.Fatalf("Unknown mode: %s. Supported modes are: usbkvm, ipkvm, cfgchip, updateprop, getcfg, setpw", *mode)
+		err = fmt.Errorf("unknown mode %q, supported are: ipkvm, helper, setpw, cfgchip, updateprop, getchipcfg, debug", *mode)
 	}
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// setPasswordMode sets a password in the terminal, for a forgotten password
+// or a host without a browser.
+func setPasswordMode() error {
+	err := openStores(time.Second)
+	if errors.Is(err, db.ErrInUse) {
+		return errors.New("dezkvmd is running. Stop it first, or change the password in the web page under Your account")
+	}
+	if err != nil {
+		return err
+	}
+	defer systemDB.Close()
+
+	password, err := readNewPassword(os.Stdin, os.Stdout)
+	if err != nil {
+		return err
+	}
+	name, err := authManager.SetPassword(*userName, password)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Password set. The user name is %q.\n", name)
+	return nil
 }

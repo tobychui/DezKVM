@@ -1,6 +1,7 @@
 package hostmgr
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -103,16 +104,19 @@ func TestProcessListMeasuresCPU(t *testing.T) {
 
 // newTestManager returns a manager whose power commands are recorded, never run.
 func newTestManager(password string) (*Manager, *[]string, *sync.Mutex) {
-	m := New(Options{ValidatePassword: func(p string) (bool, error) { return p == password, nil }})
 	var ran []string
 	var mu sync.Mutex
-	m.runCommand = func(name string, args ...string) ([]byte, error) {
+	m := New(Options{ConfirmPassword: func(_ *http.Request, p string) error {
+		if p != password {
+			return errors.New("the password is wrong")
+		}
+		return nil
+	}, Power: func(action string) error {
 		mu.Lock()
-		ran = append(ran, name+" "+strings.Join(args, " "))
-		mu.Unlock()
-		return nil, nil
-	}
-	m.isRoot = func() bool { return true }
+		defer mu.Unlock()
+		ran = append(ran, action)
+		return nil
+	}})
 	m.powerDelay = 0
 	return m, &ran, &mu
 }
@@ -164,19 +168,23 @@ func TestPowerRequiresPassword(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(*ran) != 1 || !strings.Contains((*ran)[0], "reboot") && !strings.Contains((*ran)[0], "-r now") {
+	if len(*ran) != 1 || (*ran)[0] != "reboot" {
 		t.Fatalf("expected one reboot command, ran %v", *ran)
 	}
 }
 
-func TestPowerNeedsRoot(t *testing.T) {
-	m, ran, _ := newTestManager("pw")
-	m.isRoot = func() bool { return false }
-	if rec := postPower(m, "application/json", `{"action":"shutdown","password":"pw"}`); rec.Code != http.StatusForbidden {
-		t.Fatalf("status %d, want 403 without root", rec.Code)
+// The summary tells why nothing happened, the request is over by then.
+func TestPowerFails(t *testing.T) {
+	m, _, _ := newTestManager("pw")
+	m.opt.Power = func(string) error { return errors.New("the helper is not running") }
+	if rec := postPower(m, "application/json", `{"action":"shutdown","password":"pw"}`); rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
-	if len(*ran) != 0 {
-		t.Fatalf("ran %v without root", *ran)
+	for i := 0; i < 100 && m.summary().PowerError == ""; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := m.summary().PowerError; got != "the helper is not running" {
+		t.Errorf("the summary says %q", got)
 	}
 }
 

@@ -20,7 +20,7 @@ LDFLAGS    := -s -w
 # Limit parallel compile jobs on low-memory machines, e.g. make GO_P=2
 GO_P       ?= $(shell nproc 2>/dev/null || echo 1)
 
-# Platforms built by "make release" (all linux, matching the embedded gotty binaries)
+# Platforms built by "make release" (all linux)
 RELEASE_ARCHES := amd64 arm64 arm 386
 
 # GOARCH -> cross C compiler used when the host architecture differs
@@ -42,9 +42,11 @@ help:
 	@echo "  make release-<arch>   Build one of: $(RELEASE_ARCHES)"
 	@echo "  make clean            Remove $(BUILD_DIR)/"
 
+# go needs about 200 MB for temporary files. /tmp is in memory on many boards and
+# too small for that, so they go next to the result.
 build:
-	@mkdir -p $(BUILD_DIR)
-	CGO_ENABLED=1 $(GO) build -p $(GO_P) -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY) .
+	@mkdir -p $(BUILD_DIR)/tmp
+	CGO_ENABLED=1 GOTMPDIR="$(CURDIR)/$(BUILD_DIR)/tmp" $(GO) build -p $(GO_P) -trimpath -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY) .
 	@echo "Built $(BUILD_DIR)/$(BINARY) ($(VERSION))"
 
 release: $(addprefix release-,$(RELEASE_ARCHES))

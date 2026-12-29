@@ -107,7 +107,7 @@ func probeRKMPP() (ok bool, detail string, hint string, bin string) {
 		"-f", "null", "-").CombinedOutput()
 	if err != nil {
 		return false, fmt.Sprintf("h264_rkmpp test encode with %s failed: %s", bin, firstLine(string(out))),
-			"Make sure dezkvmd can open " + mppServiceDevice + " (run it as root or add the user to the \"video\" group).", ""
+			"Make sure dezkvmd can open " + mppServiceDevice + " (its service needs the udev rule that install_service.sh writes).", ""
 	}
 	return true, fmt.Sprintf("ready (%s, %s)", soc, bin), "", bin
 }

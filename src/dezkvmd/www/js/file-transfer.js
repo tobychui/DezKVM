@@ -12,14 +12,15 @@
         GET    /files?path=          list a directory
         POST   /files                create   {path, type:"file"|"dir"}
         DELETE /files?path=          delete
-        POST   /upload               multipart {path, files[]}
         POST   /rename               {path, new_name}
         POST   /move                 {src, dst}
-        POST   /copy                 {src, dst}
-        GET    /download?path=       download a file
-        GET    /volume               capacity + filesystem info
+        GET    /download?path=       save a file
+        GET    /view?path=           the same for the file viewer, file-viewer.js
         GET    /thumb?path=          cached preview image (see THUMB_URL)
-        POST   /unmount              flush and unmount the drive
+
+    Copying, and moving to another drive, is a job of the host, see
+    /api/v1/transfers in job_handlers.go. Uploads are sent by the viewer around
+    this page. It shows the progress of both.
 */
 (function () {
     'use strict';
@@ -29,7 +30,6 @@
     const params = new URLSearchParams(window.location.search);
     const UUID = params.get('uuid') || '';
     const API = '/api/v1/storage/' + UUID;
-    const CSRF = (document.querySelector('meta[name="dezkvm.csrf.token"]') || {}).content || '';
 
     // Directory entries created by the host OS. They are hidden from the
     // sidebar shortcuts (the listing itself still shows them) so the
@@ -60,7 +60,8 @@
         storageUuid: '',      // mass-storage UUID, shown in the path bar
         side: 'unknown',      // 'kvm' | 'remote' | 'unknown'
         browsable: false,
-        devicePath: ''
+        problem: '',          // why the KVM could not open the drive
+        ports: []             // all ports, targets for a copy
     };
 
     /* ------------------------------------------------------------ icons */
@@ -83,8 +84,6 @@
         copy:    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>',
         rename:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17v3Z"/><path d="M14.5 7.5 16.5 9.5"/></svg>',
         search:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>',
-        eject:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 5 5 14h14L12 5Z"/><path d="M5 18h14" stroke-linecap="round"/></svg>',
-        info:    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.8h.01"/></svg>',
         selectall:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="3"/><path d="m8 12 3 3 5-6"/></svg>',
         home:    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 10 8-6 8 6v9a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1v-9Z"/></svg>',
         empty:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>',
@@ -99,7 +98,6 @@
             .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
-    function csrfHeader() { return { 'dezkvm_csrf_token': CSRF }; }
 
     function fmtSize(bytes) {
         if (bytes == null) return '';
@@ -137,7 +135,7 @@
     }
 
     function toast(msg, cls) {
-        if (window.$ && $.toast) $.toast({ message: msg, class: cls || '', duration: 3200 });
+        if (window.$ && $.toast) $.toast({ message: esc(msg), class: cls || '', duration: cls === 'error' ? 6000 : 3200 });
     }
 
     function shortDeviceId() {
@@ -222,17 +220,22 @@
     // re-run on a timer and whenever the shell notifies us.
     function refreshStorageState(then) {
         $.ajax({
-            url: '/api/v1/instances',
+            url: '/api/v1/instances?need=files',
             method: 'GET',
             success: function (list) {
                 if (!Array.isArray(list)) list = [];
+                state.ports = list;
                 const inst = list.find(function (i) { return i.uuid === UUID; });
                 if (inst) {
                     state.storageUuid = inst.storage_uuid || '';
-                    state.devicePath = inst.storage_device || '';
                     state.side = inst.usb_mass_storage_side === 2 ? 'remote' : 'kvm';
                     state.browsable = !!inst.storage_browsable;
+                    // No drive to be seen, for example because the unit is unplugged
+                    const drive = (inst.parts || {}).drive;
+                    state.problem = (drive || {}).reason || '';
+                    state.missing = drive && drive.state !== 'ready' ? (drive.reason || 'The USB drive is not found') : '';
                 } else {
+                    state.missing = 'This port is not known';
                     state.side = 'unknown';
                     state.browsable = false;
                 }
@@ -242,6 +245,7 @@
             error: function () {
                 state.side = 'unknown';
                 state.browsable = false;
+                state.missing = '';
                 applyStorageState();
                 if (then) then();
             }
@@ -249,7 +253,7 @@
     }
 
     function storageAvailable() {
-        return state.side === 'kvm' && state.browsable;
+        return state.side === 'kvm' && state.browsable && !state.missing;
     }
 
     // Mirrors the storage side into every part of the UI: the side chip, the
@@ -259,10 +263,10 @@
         chip.classList.remove('kvm', 'remote');
         if (state.side === 'kvm') {
             chip.classList.add('kvm');
-            el('ft-sidelabel').textContent = 'KVM Side';
+            el('ft-sidelabel').textContent = 'With the KVM';
         } else if (state.side === 'remote') {
             chip.classList.add('remote');
-            el('ft-sidelabel').textContent = 'Remote Side';
+            el('ft-sidelabel').textContent = 'With the computer';
         } else {
             el('ft-sidelabel').textContent = 'Unknown';
         }
@@ -270,20 +274,32 @@
         const banner = el('ft-banner');
         const available = storageAvailable();
 
-        if (state.side === 'remote') {
+        if (state.missing) {
+            banner.className = 'ft-banner warn shown';
+            banner.querySelector('.ft-banner-icon').innerHTML = ICON.unplug;
+            banner.querySelector('.ft-banner-text').innerHTML = '<b>Storage not available.</b><span></span>';
+            banner.querySelector('.ft-banner-text span').textContent = state.missing + '.';
+            el('ft-banner-action').style.display = 'none';
+        } else if (state.side === 'remote') {
             banner.className = 'ft-banner warn shown';
             banner.querySelector('.ft-banner-icon').innerHTML = ICON.unplug;
             banner.querySelector('.ft-banner-text').innerHTML =
                 '<b>Storage disconnected — the USB drive is attached to the remote computer.</b>' +
-                '<span>The files are not readable from the KVM side. Switch the USB back to the KVM side to browse them here.</span>';
-            el('ft-banner-action').textContent = 'Switch to KVM Side';
+                '<span>Connect it to the KVM to see its files here.</span>';
+            el('ft-banner-action').textContent = 'Connect it to the KVM';
+            el('ft-banner-action').style.display = '';
+        } else if (state.side === 'kvm' && !state.browsable && !state.problem) {
+            banner.className = 'ft-banner warn shown';
+            banner.querySelector('.ft-banner-icon').innerHTML = ICON.unplug;
+            banner.querySelector('.ft-banner-text').innerHTML = '<b>The USB drive is unmounted.</b><span>Mount it to see its files here.</span>';
+            el('ft-banner-action').textContent = 'Mount';
             el('ft-banner-action').style.display = '';
         } else if (state.side === 'kvm' && !state.browsable) {
             banner.className = 'ft-banner warn shown';
             banner.querySelector('.ft-banner-icon').innerHTML = ICON.warn;
             banner.querySelector('.ft-banner-text').innerHTML =
                 '<b>Storage not browsable.</b>' +
-                '<span>The drive is on the KVM side but could not be mounted — it may be unformatted, unplugged, or using an unsupported filesystem.</span>';
+                '<span>The KVM has the drive but could not open it — it may be unformatted, unplugged, or using an unsupported filesystem.</span>';
             el('ft-banner-action').style.display = 'none';
         } else {
             banner.className = 'ft-banner';
@@ -378,7 +394,10 @@
             data: { path: state.path },
             success: function (entries) {
                 state.entries = Array.isArray(entries) ? entries : [];
+                // What is still there stays selected when a file arrives
+                const before = state.selection;
                 state.selection = {};
+                state.entries.forEach(function (e) { if (before[e.name]) state.selection[e.name] = true; });
                 renderEntries();
                 renderSidebar();
             },
@@ -543,6 +562,7 @@
             const tdName = document.createElement('td');
             tdName.innerHTML = '<span class="ft-cell-name">' + DezFileIcons.svg(e, 20) +
                 '<span class="ft-name-text">' + esc(e.name) + '</span></span>';
+            tdName.title = e.name;
             tr.appendChild(tdName);
 
             const tdSize = document.createElement('td');
@@ -709,9 +729,30 @@
     }
 
     function open(e) {
-        const entryPath = joinPath(state.path, e.name);
-        if (e.is_dir) navigate(entryPath);
-        else window.open(API + '/download?path=' + encodeURIComponent(entryPath), '_blank');
+        if (e.is_dir) navigate(joinPath(state.path, e.name));
+        else view(e);
+    }
+
+    // The file viewer covers the list while a file is open
+    let viewer = null;
+
+    function view(e) {
+        const files = sortedEntries(), folder = state.path;
+        import('/js/file-viewer.js').then(function (m) {
+            viewer = viewer || new m.FileViewer({
+                api: API,
+                shown: function (name, dir) {
+                    if (dir !== state.path || !state.entries.some(function (x) { return x.name === name; })) return;
+                    select(name, false, false);
+                    const row = document.querySelector('#ft-content .selected');
+                    if (row) row.scrollIntoView({ block: 'nearest' });
+                },
+                go: navigate
+            });
+            if (!viewer.open) viewer.start(files, folder, e.name);
+        }).catch(function () {
+            toast('The file viewer could not be loaded', 'error');
+        });
     }
 
     /* -------------------------------------------------------- selection */
@@ -775,8 +816,10 @@
     function entryMenu(e) {
         const entryPath = joinPath(state.path, e.name);
         return [
-            { label: e.is_dir ? 'Open' : 'Download', icon: e.is_dir ? 'forward' : 'download',
-              onClick: function () { open(e); } },
+            { label: 'Open', icon: 'forward', onClick: function () { open(e); } }
+        ].concat(e.is_dir ? [] : [
+            { label: 'Download', icon: 'download', onClick: function () { saveFile(e); } }
+        ], [
             { sep: true },
             { label: 'Rename…', icon: 'rename', onClick: function () { promptRename(e); } },
             { label: 'Move to…', icon: 'move', onClick: function () { promptTransfer('move'); } },
@@ -784,7 +827,16 @@
             { sep: true },
             { label: 'Delete', icon: 'trash', danger: true,
               onClick: function () { confirmDelete([{ name: e.name, path: entryPath, is_dir: e.is_dir }]); } }
-        ];
+        ]);
+    }
+
+    function saveFile(e) {
+        const a = document.createElement('a');
+        a.href = API + '/download?path=' + encodeURIComponent(joinPath(state.path, e.name));
+        a.download = e.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
     }
 
     function downloadSelected() {
@@ -793,14 +845,7 @@
         const files = selectedEntries().filter(function (e) { return !e.is_dir; });
         if (files.length === 0) { toast('Select at least one file to download'); return; }
         files.forEach(function (e, i) {
-            setTimeout(function () {
-                const a = document.createElement('a');
-                a.href = API + '/download?path=' + encodeURIComponent(joinPath(state.path, e.name));
-                a.download = e.name;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-            }, i * 350);
+            setTimeout(function () { saveFile(e); }, i * 350);
         });
     }
 
@@ -829,7 +874,6 @@
             $.ajax({
                 url: API + '/files?path=' + encodeURIComponent(it.path),
                 method: 'DELETE',
-                headers: csrfHeader(),
                 complete: function (xhr) {
                     if (xhr.status >= 200 && xhr.status < 300) done++; else failed++;
                     next();
@@ -849,9 +893,8 @@
                     url: API + '/rename',
                     method: 'POST',
                     contentType: 'application/json',
-                    headers: csrfHeader(),
                     data: JSON.stringify({ path: joinPath(state.path, e.name), new_name: v }),
-                    success: function () { toast('Renamed to ' + esc(v)); invalidateRoot(); loadDir(); },
+                    success: function () { toast('Renamed to ' + v); invalidateRoot(); loadDir(); },
                     error: function (xhr) { toast('Rename failed: ' + (xhr.responseText || xhr.status), 'error'); }
                 });
             }
@@ -859,35 +902,116 @@
         setTimeout(function () { el('ft-rename-input').focus(); el('ft-rename-input').select(); }, 150);
     }
 
-    // Destination picker shared by Move and Copy.
-    let pickerPath = '/';
-    let pickerMode = 'move';
+    /* Destination picker shared by Move and Copy. It asks for the port and the
+       folder first. If names exist already or files cannot be copied, it asks
+       what to do about that. */
+    const picker = { mode: 'copy', port: UUID, path: '/', items: [], timer: 0, busy: false, plan: null };
+    const pickerPort = function () { return state.ports.find(function (p) { return p.uuid === picker.port; }); };
+    const pickerApi = function () { return '/api/v1/storage/' + picker.port; };
+    const plural = function (n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); };
+    function errorText(xhr) { return xhr.status ? (xhr.responseText || 'Error ' + xhr.status).trim() : 'The host cannot be reached.'; }
+    function pickerError(text) { el('ft-picker-error').textContent = text ? text[0].toUpperCase() + text.slice(1) : ''; }
 
     function promptTransfer(mode) {
-        if (!selectedNames().length) return;
-        pickerMode = mode;
-        el('ft-picker-title').textContent = mode === 'move' ? 'Move to folder' : 'Copy to folder';
-        el('ft-picker-confirm').textContent = mode === 'move' ? 'Move here' : 'Copy here';
-        loadPicker('/');
+        picker.items = selectedNames();
+        if (!picker.items.length) return;
+        picker.mode = mode;
+        picker.from = state.path;
+        pickerError('');
+        const what = picker.items.length === 1 ? '“' + picker.items[0] + '”' : picker.items.length + ' items';
+        el('ft-picker-title').textContent = (mode === 'move' ? 'Move ' : 'Copy ') + what;
+
+        // The port that was chosen last, if it still has a drive
+        const select = el('ft-picker-port');
+        const targets = state.ports.filter(function (p) { return p.parts && p.parts.drive && p.state !== 'disconnected'; });
+        select.innerHTML = '';
+        targets.forEach(function (p) {
+            const option = document.createElement('option');
+            option.value = p.uuid;
+            option.textContent = p.name + (p.uuid === UUID ? ' (this drive)' : '');
+            select.appendChild(option);
+        });
+        if (!targets.some(function (p) { return p.uuid === picker.port; })) picker.port = UUID;
+        select.value = picker.port;
+        el('ft-picker-handover').checked = false;
+        el('ft-picker-create').hidden = true;
+        picker.plan = null;
+        openPickerPort(picker.port, picker.port === UUID ? state.path : '/');
+
+        clearInterval(picker.timer);
+        picker.timer = setInterval(function () { refreshStorageState(followPickerPort); }, 2000);
         $('#ft-modal-picker').modal({
-            onApprove: function () { runTransfer(pickerMode, pickerPath); }
+            onApprove: function () { confirmTransfer(); return false; },
+            onHidden: function () { clearInterval(picker.timer); }
         }).modal('show');
+        select.focus();
+    }
+    const closePicker = function () { $('#ft-modal-picker').modal('hide'); };
+
+    // What the dialog shows depends on where the drive of the port is
+    function pickerProblem(p) {
+        if (!p || !p.parts || !p.parts.drive) return 'This port has no USB drive.';
+        if (p.usb_mass_storage_side === 2) return 'The computer of this port has the drive. To copy files to it, it has to be connected to the KVM.';
+        if (!p.storage_browsable) return p.parts.drive.reason ? 'The drive cannot be used: ' + p.parts.drive.reason + '.' : 'The drive is unmounted.';
+        return '';
+    }
+    function openPickerPort(uuid, path) {
+        picker.port = uuid;
+        picker.path = path || '/';
+        picker.problem = null;
+        followPickerPort();
+    }
+    function followPickerPort() {
+        const p = pickerPort();
+        const problem = pickerProblem(p);
+        el('ft-picker-hand').hidden = picker.port === UUID;
+        const changed = problem !== picker.problem;
+        picker.problem = problem;
+        showPickerStage();
+        if (changed && !problem) loadPicker(picker.path);
+    }
+    function showPickerStage() {
+        const asking = !!picker.plan;
+        const problem = picker.problem;
+        el('ft-picker-choose').hidden = asking;
+        el('ft-picker-ask').hidden = !asking;
+        el('ft-picker-away').hidden = !problem;
+        el('ft-picker-folder').hidden = !!problem;
+        el('ft-picker-away').querySelector('p').textContent = problem || '';
+        const p = pickerPort();
+        el('ft-picker-take').hidden = !(p && p.parts && p.parts.drive && (p.usb_mass_storage_side === 2 || !p.parts.drive.reason));
+        el('ft-picker-take').textContent = p && p.usb_mass_storage_side === 2 ? 'Connect it to the KVM' : 'Mount it';
+        const button = el('ft-picker-confirm');
+        button.textContent = asking ? 'Continue' : (picker.mode === 'move' ? 'Move here' : 'Copy here');
+        button.classList.toggle('disabled', picker.busy || !!problem);
+    }
+    function takePickerDrive() {
+        pickerError('');
+        el('ft-picker-take').disabled = requestSideSwitch('kvm', picker.port); // until the answer comes
     }
 
     function loadPicker(path) {
-        pickerPath = normPath(path);
-        el('ft-picker-path').textContent = shortDeviceId() + ':' + pickerPath;
+        const port = picker.port;
+        picker.path = normPath(path);
+        el('ft-picker-path').textContent = picker.path === '/' ? 'Root folder' : picker.path;
         const list = el('ft-picker-list');
-        list.innerHTML = '<div style="padding:10px;color:var(--dez-text-sub)">Loading…</div>';
+        const note = function (text) {
+            const div = document.createElement('div');
+            div.className = 'ft-picker-note';
+            div.textContent = text;
+            return div;
+        };
+        list.replaceChildren(note('Loading…'));
         $.ajax({
-            url: API + '/files', method: 'GET', data: { path: pickerPath },
+            url: pickerApi() + '/files', method: 'GET', data: { path: picker.path },
             success: function (entries) {
+                if (port !== picker.port || normPath(path) !== picker.path) return;
                 list.innerHTML = '';
-                if (pickerPath !== '/') {
+                if (picker.path !== '/') {
                     const up = document.createElement('button');
                     up.className = 'ft-picker-row';
                     up.innerHTML = ICON.up + '<span>..</span>';
-                    up.addEventListener('click', function () { loadPicker(parentPath(pickerPath)); });
+                    up.addEventListener('click', function () { loadPicker(parentPath(picker.path)); });
                     list.appendChild(up);
                 }
                 const dirs = (entries || []).filter(function (e) { return e.is_dir; });
@@ -896,50 +1020,137 @@
                     const row = document.createElement('button');
                     row.className = 'ft-picker-row';
                     row.innerHTML = DezFileIcons.svg({ is_dir: true }, 17) + '<span>' + esc(e.name) + '</span>';
-                    row.addEventListener('click', function () { loadPicker(joinPath(pickerPath, e.name)); });
+                    row.addEventListener('click', function () { loadPicker(joinPath(picker.path, e.name)); });
                     list.appendChild(row);
                 });
-                if (!dirs.length && pickerPath === '/') {
-                    list.innerHTML = '<div style="padding:10px;color:var(--dez-text-sub)">No sub-folders.</div>';
-                }
+                if (!dirs.length) list.appendChild(note('No folders in here.'));
             },
-            error: function () {
-                list.innerHTML = '<div style="padding:10px;color:var(--dez-red)">Failed to read folder.</div>';
+            error: function (xhr) {
+                if (picker.path !== '/') { loadPicker('/'); return; } // the folder is gone
+                list.replaceChildren(note(errorText(xhr)));
             }
         });
     }
-
-    function runTransfer(mode, dstDir) {
-        const items = selectedEntries().map(function (e) {
-            return { name: e.name, src: joinPath(state.path, e.name) };
+    function createPickerFolder(ev) {
+        ev.preventDefault();
+        const name = el('ft-picker-name').value.trim();
+        if (!name) return;
+        const path = joinPath(picker.path, name);
+        pickerError('');
+        $.ajax({
+            url: pickerApi() + '/files', method: 'POST', contentType: 'application/json', data: JSON.stringify({ path: path, type: 'dir' }),
+            success: function () {
+                el('ft-picker-create').hidden = true;
+                if (picker.port === UUID) { invalidateRoot(); loadDir(); }
+                loadPicker(path);
+            },
+            error: function (xhr) { pickerError(errorText(xhr)); }
         });
-        if (!items.length) return;
-        if (normPath(dstDir) === normPath(state.path) && mode === 'move') {
-            toast('Source and destination are the same folder');
-            return;
-        }
-        let failed = 0;
-        const next = function () {
-            if (!items.length) {
-                if (failed) toast(failed + ' item(s) failed', 'error');
-                else toast(mode === 'move' ? 'Moved' : 'Copied');
-                invalidateRoot();
-                loadDir();
-                return;
-            }
-            const it = items.shift();
+    }
+
+    function confirmTransfer() {
+        if (picker.busy || picker.problem) return;
+        if (picker.mode === 'move' && picker.port === UUID) { moveHere(); return; }
+        const chosen = document.querySelector('#ft-picker-ask input:checked');
+        const request = {
+            from: UUID, paths: picker.items.map(function (name) { return joinPath(picker.from, name); }),
+            to: picker.port, folder: picker.path, move: picker.mode === 'move',
+            existing: picker.plan && chosen ? chosen.value : '', omit: !!picker.plan,
+            hand_over: picker.port !== UUID && el('ft-picker-handover').checked
+        };
+        const send = function (url, then) {
+            picker.busy = true;
+            showPickerStage();
+            pickerError('');
             $.ajax({
-                url: API + '/' + mode,
-                method: 'POST',
-                contentType: 'application/json',
-                headers: csrfHeader(),
-                data: JSON.stringify({ src: it.src, dst: joinPath(dstDir, it.name) }),
-                complete: function (xhr) {
-                    if (!(xhr.status >= 200 && xhr.status < 300)) failed++;
-                    next();
-                }
+                url: url, method: 'POST', contentType: 'application/json', data: JSON.stringify(request),
+                success: function (answer) { picker.busy = false; then(answer); },
+                error: function (xhr) { picker.busy = false; pickerError(errorText(xhr)); showPickerStage(); }
             });
         };
+        send('/api/v1/transfers/check', function (plan) {
+            if (plan.blocked) pickerError('This does not work: ' + plan.blocked + '.');
+            else if ((plan.existing_count && !request.existing) || (plan.omitted_count && !request.omit)) askAbout(plan);
+            else {
+                send('/api/v1/transfers', function () {
+                    closePicker();
+                    toast(picker.mode === 'move' ? 'Moving has started' : 'Copying has started');
+                });
+                return;
+            }
+            showPickerStage();
+        });
+    }
+
+    // Names that exist already, and files that the drive cannot take
+    function askAbout(plan) {
+        picker.plan = plan;
+        const box = el('ft-picker-ask');
+        box.innerHTML = '';
+        const add = function (tag, text) {
+            const node = document.createElement(tag);
+            if (text) node.textContent = text;
+            box.appendChild(node);
+            return node;
+        };
+        const names = function (list, count) {
+            const ul = add('ul');
+            list.forEach(function (text) { ul.appendChild(document.createElement('li')).textContent = text; });
+            if (count > list.length) ul.appendChild(document.createElement('li')).textContent = 'and ' + (count - list.length) + ' more';
+        };
+        if (plan.existing_count) {
+            add('p', plural(plan.existing_count, 'file') + (plan.existing_count === 1 ? ' exists' : ' exist') + ' already:');
+            names(plan.existing, plan.existing_count);
+            const choices = add('fieldset');
+            [['skip', 'Skip, the files on the drive stay'], ['replace', 'Replace the files on the drive'],
+                ['keep', 'Keep both, the copies get a number']].forEach(function (c, i) {
+                const label = document.createElement('label');
+                label.className = 'ft-check';
+                label.innerHTML = '<input type="radio" name="ft-existing"><span></span>';
+                label.firstChild.value = c[0];
+                label.firstChild.checked = i === 0;
+                label.lastChild.textContent = c[1];
+                choices.appendChild(label);
+            });
+        }
+        if (plan.omitted_count) {
+            add('p', plural(plan.omitted_count, 'item') + ' cannot be copied and ' + (plan.omitted_count === 1 ? 'is' : 'are') + ' left out:');
+            names(plan.omitted.map(function (o) { return o.name + ': ' + o.reason; }), plan.omitted_count);
+        }
+        const first = box.querySelector('input');
+        if (first) first.focus();
+    }
+
+    // On the same drive, moving only changes the names
+    function moveHere() {
+        if (normPath(picker.path) === normPath(picker.from)) { pickerError('They are in this folder already.'); return; }
+        const items = picker.items.slice(), problems = [];
+        const count = items.length;
+        const next = function () {
+            if (!items.length) {
+                picker.busy = false;
+                invalidateRoot();
+                loadDir();
+                if (!problems.length) { closePicker(); toast(plural(count, 'item') + ' moved'); return; }
+                pickerError(problems.join(' '));
+                picker.items = problems.map(function (p) { return p.name; });
+                showPickerStage();
+                return;
+            }
+            const name = items.shift();
+            $.ajax({
+                url: API + '/move', method: 'POST', contentType: 'application/json',
+                data: JSON.stringify({ src: joinPath(picker.from, name), dst: joinPath(picker.path, name) }),
+                error: function (xhr) {
+                    const text = errorText(xhr);
+                    problems.push({ name: name, toString: function () { return name + ': ' + text + '.'; } });
+                },
+                complete: next
+            });
+        };
+        picker.busy = true;
+        pickerError('');
+        showPickerStage();
         next();
     }
 
@@ -956,9 +1167,8 @@
                     url: API + '/files',
                     method: 'POST',
                     contentType: 'application/json',
-                    headers: csrfHeader(),
                     data: JSON.stringify({ path: joinPath(state.path, v), type: type }),
-                    success: function () { toast('Created ' + esc(v)); invalidateRoot(); loadDir(); },
+                    success: function () { toast('Created ' + v); invalidateRoot(); loadDir(); },
                     error: function (xhr) { toast('Create failed: ' + (xhr.responseText || xhr.status), 'error'); }
                 });
             }
@@ -972,49 +1182,28 @@
 
     /* ---------------------------------------------------------- upload */
 
+    // The drive panel around this page sends the files (js/file-uploads.js), so
+    // that they go on when the panel closes. It shows the progress.
     function uploadFiles(fileList) {
-        if (!fileList || !fileList.length) return;
-        if (!storageAvailable()) { toast('Storage is not connected to the KVM side', 'error'); return; }
-
-        const fd = new FormData();
-        fd.append('path', state.path);
-        for (let i = 0; i < fileList.length; i++) fd.append('files', fileList[i]);
-
-        const prog = el('ft-progress');
-        prog.classList.add('shown');
-        el('ft-progress-label').textContent = 'Uploading ' + fileList.length + ' file' + (fileList.length !== 1 ? 's' : '') + '…';
-        el('ft-progress-bar').style.width = '0%';
-
-        $.ajax({
-            url: API + '/upload',
-            method: 'POST',
-            headers: csrfHeader(),
-            data: fd,
-            processData: false,
-            contentType: false,
-            xhr: function () {
-                const x = $.ajaxSettings.xhr();
-                if (x.upload) {
-                    x.upload.addEventListener('progress', function (ev) {
-                        if (!ev.lengthComputable) return;
-                        el('ft-progress-bar').style.width = ((ev.loaded / ev.total) * 100).toFixed(1) + '%';
-                    });
-                }
-                return x;
-            },
-            success: function (res) {
-                prog.classList.remove('shown');
-                const n = (res && res.uploaded) ? res.uploaded.length : fileList.length;
-                toast('Uploaded ' + n + ' file' + (n !== 1 ? 's' : ''));
-                invalidateRoot();
-                loadDir();
-            },
-            error: function (xhr) {
-                prog.classList.remove('shown');
-                toast('Upload failed: ' + (xhr.responseText || xhr.status), 'error');
-            }
-        });
+        const files = Array.prototype.slice.call(fileList || []);
         el('ft-fileinput').value = '';
+        if (!files.length) return;
+        if (!storageAvailable()) { toast('The USB drive is not connected to the KVM', 'error'); return; }
+        if (window.parent === window) { toast('Open the drive panel of the port to upload files', 'error'); return; }
+        window.parent.postMessage({ type: 'dezkvm-upload-files', folder: normPath(state.path), files: files }, window.location.origin);
+    }
+
+    // The files that were dropped. Folders look like files that cannot be read.
+    function droppedFiles(dt) {
+        const items = Array.prototype.slice.call(dt.items || []).filter(function (i) { return i.kind === 'file'; });
+        let folders = 0;
+        const files = [];
+        items.forEach(function (item) {
+            const entry = item.webkitGetAsEntry && item.webkitGetAsEntry();
+            if (entry && entry.isDirectory) folders++; else files.push(item.getAsFile());
+        });
+        if (folders) toast('Folders cannot be uploaded, only the files in them', 'error');
+        return items.length ? files.filter(Boolean) : dt.files;
     }
 
     function initDropTarget() {
@@ -1051,89 +1240,9 @@
             ev.preventDefault();
             depth = 0;
             overlay.classList.remove('shown');
-            if (!storageAvailable()) { toast('Storage is not connected to the KVM side', 'error'); return; }
-            uploadFiles(ev.dataTransfer.files);
+            if (!storageAvailable()) { toast('The USB drive is not connected to the KVM', 'error'); return; }
+            uploadFiles(droppedFiles(ev.dataTransfer));
         });
-    }
-
-    /* ------------------------------------------------ device info / eject */
-
-    function showDeviceInfo() {
-        const body = el('ft-info-body');
-        body.innerHTML = '<div style="padding:10px;color:var(--dez-text-sub)">Reading volume information…</div>';
-        $('#ft-modal-info').modal({}).modal('show');
-
-        $.ajax({
-            url: API + '/volume',
-            method: 'GET',
-            success: function (v) { renderDeviceInfo(v); },
-            error: function (xhr) {
-                // /volume needs a mount, so it is expected to fail while the
-                // drive is on the remote side -- still show what we do know.
-                renderDeviceInfo(null, xhr.status === 503
-                    ? 'The drive is not mounted on the KVM side.'
-                    : ('Could not read volume information (' + xhr.status + ').'));
-            }
-        });
-    }
-
-    function renderDeviceInfo(v, note) {
-        const rows = [];
-        rows.push(['Storage UUID', state.storageUuid || '—']);
-        rows.push(['Device node', state.devicePath || '—']);
-        rows.push(['Attached to', state.side === 'remote' ? 'Remote computer' : (state.side === 'kvm' ? 'KVM host' : 'Unknown')]);
-        rows.push(['Browsable', state.browsable ? 'Yes' : 'No']);
-
-        let meter = '';
-        if (v) {
-            if (v.disk_model) rows.push(['Disk model', v.disk_model]);
-            rows.push(['Filesystem', v.fs_type ? v.fs_type.toUpperCase() : 'Unknown']);
-            rows.push(['Capacity', fmtSize(v.total_bytes)]);
-            rows.push(['Used', fmtSize(v.used_bytes)]);
-            rows.push(['Free', fmtSize(v.free_bytes)]);
-
-            const pct = v.total_bytes ? (v.used_bytes / v.total_bytes) * 100 : 0;
-            const cls = pct >= 95 ? 'full' : (pct >= 80 ? 'high' : '');
-            meter = '<div style="margin-bottom:12px">' +
-                '<div class="ft-meter ' + cls + '"><i style="width:' + pct.toFixed(1) + '%"></i></div>' +
-                '<div style="font-size:12px;color:var(--dez-text-sub)">' +
-                fmtSize(v.free_bytes) + ' free of ' + fmtSize(v.total_bytes) +
-                ' (' + pct.toFixed(0) + '% used)</div></div>';
-
-            if (v.categories) {
-                const c = v.categories;
-                rows.push(['Media files', fmtSize(c.media_bytes)]);
-                rows.push(['Binaries', fmtSize(c.binary_bytes)]);
-                rows.push(['Text files', fmtSize(c.text_bytes)]);
-                rows.push(['Other', fmtSize(c.other_bytes)]);
-            }
-        }
-
-        el('ft-info-body').innerHTML =
-            (note ? '<div style="margin-bottom:10px;color:var(--dez-orange);font-size:12.5px">' + esc(note) + '</div>' : '') +
-            meter +
-            '<table class="ft-kv">' + rows.map(function (r) {
-                return '<tr><td>' + esc(r[0]) + '</td><td>' + esc(r[1]) + '</td></tr>';
-            }).join('') + '</table>';
-    }
-
-    function confirmUnmount() {
-        $('#ft-modal-unmount').modal({
-            onApprove: function () {
-                $.ajax({
-                    url: API + '/unmount',
-                    method: 'POST',
-                    headers: csrfHeader(),
-                    success: function () {
-                        toast('Drive unmounted — safe to switch or unplug');
-                        refreshStorageState();
-                    },
-                    error: function (xhr) {
-                        toast('Unmount failed: ' + (xhr.responseText || xhr.status), 'error');
-                    }
-                });
-            }
-        }).modal('show');
     }
 
     /* ------------------------------------------------------------ search */
@@ -1196,12 +1305,10 @@
 
         el('ft-sidechip').addEventListener('click', function () {
             showMenu(el('ft-sidechip'), [
-                { label: 'Attach USB to KVM side', icon: 'refresh',
+                { label: 'Connect the drive to the KVM', icon: 'refresh',
                   disabled: state.side === 'kvm', onClick: function () { requestSideSwitch('kvm'); } },
-                { label: 'Attach USB to remote side', icon: 'refresh',
-                  disabled: state.side === 'remote', onClick: function () { requestSideSwitch('remote'); } },
-                { sep: true },
-                { label: 'Device information…', icon: 'info', onClick: showDeviceInfo }
+                { label: 'Connect the drive to the computer', icon: 'refresh',
+                  disabled: state.side === 'remote', onClick: function () { requestSideSwitch('remote'); } }
             ]);
         });
         el('ft-banner-action').addEventListener('click', function () { requestSideSwitch('kvm'); });
@@ -1221,11 +1328,7 @@
                       updateSelectionUi();
                   } },
                 { label: 'New file…', icon: 'newfile', disabled: !storageAvailable(),
-                  onClick: function () { promptCreate('file'); } },
-                { sep: true },
-                { label: 'Device information…', icon: 'info', onClick: showDeviceInfo },
-                { label: 'Unmount drive', icon: 'eject', disabled: !storageAvailable(),
-                  onClick: confirmUnmount }
+                  onClick: function () { promptCreate('file'); } }
             ], 'right');
         });
 
@@ -1244,6 +1347,15 @@
         });
         el('ft-op-move').addEventListener('click', function () { promptTransfer('move'); });
         el('ft-op-copy').addEventListener('click', function () { promptTransfer('copy'); });
+        el('ft-picker-port').addEventListener('change', function () { pickerError(''); openPickerPort(this.value); });
+        el('ft-picker-take').addEventListener('click', takePickerDrive);
+        el('ft-picker-new').innerHTML = ICON.newfolder + '<span>New folder</span>';
+        el('ft-picker-new').addEventListener('click', function () {
+            el('ft-picker-create').hidden = false;
+            el('ft-picker-name').value = '';
+            el('ft-picker-name').focus();
+        });
+        el('ft-picker-create').addEventListener('submit', createPickerFolder);
         el('ft-op-more').addEventListener('click', function () {
             const sel = selectedEntries();
             showMenu(el('ft-op-more'), [
@@ -1281,8 +1393,10 @@
         });
 
         document.addEventListener('keydown', function (ev) {
-            if (ev.target.matches('input, textarea')) return;
-            if (ev.key === 'Delete' && selectedNames().length) {
+            if (ev.target.matches('input, textarea') || (viewer && viewer.open)) return;
+            if (ev.key === 'Enter' && selectedNames().length === 1 && !ev.target.closest('button, a') && !document.querySelector('.ui.modal.active')) {
+                open(selectedEntries()[0]);
+            } else if (ev.key === 'Delete' && selectedNames().length) {
                 el('ft-op-delete').click();
             } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'a') {
                 ev.preventDefault();
@@ -1315,23 +1429,29 @@
             refreshStorageState(function () {
                 if (storageAvailable()) navigate('/');
             });
+        } else if (d.type === 'dezkvm-storage-side-answered') {
+            if (!el('ft-picker-take').disabled) return;
+            el('ft-picker-take').disabled = false;
+            refreshStorageState(followPickerPort);
+        } else if (d.type === 'dezkvm-files-changed') { // by a copy or an upload
+            invalidateRoot();
+            loadDir();
         } else if (d.type === 'dezkvm-format-complete') {
             rootCache = null;
             refreshStorageState(function () { navigate('/'); });
         }
     });
 
-    function requestSideSwitch(side) {
-        // The switch itself is driven by the viewport window (it owns the
-        // aux-MCU helpers); ask it to do the work and wait for its reply.
-        try {
-            if (window.parent && window.parent !== window) {
-                window.parent.postMessage({ type: 'dezkvm-request-storage-side', side: side }, '*');
-                toast('Switching the USB drive to the ' + (side === 'kvm' ? 'KVM' : 'remote') + ' side…');
-                return;
-            }
-        } catch (e) { /* fall through */ }
-        toast('Use the Virtual USB tool to switch sides', 'error');
+    function requestSideSwitch(side, port) {
+        // The drive panel around this page switches the drive, and reminds
+        // of ejecting it first. port is another one than that of this page.
+        // Returns whether an answer will come.
+        if (window.parent !== window) {
+            window.parent.postMessage({ type: 'dezkvm-request-storage-side', side: side, port: port }, window.location.origin);
+            return true;
+        }
+        toast('Open the drive panel of the port to switch the drive', 'error');
+        return false;
     }
 
     /* -------------------------------------------------------------- init */
@@ -1352,9 +1472,9 @@
     // The drive can be switched away by the settings overlay, the viewport
     // toolbar or the physical button, none of which necessarily notify us.
     setInterval(function () {
-        const before = state.side + '|' + state.browsable;
+        const before = state.side + '|' + storageAvailable();
         refreshStorageState(function () {
-            if (before !== state.side + '|' + state.browsable && storageAvailable()) {
+            if (before !== state.side + '|' + storageAvailable() && storageAvailable()) {
                 rootCache = null;
                 navigate('/');
             }

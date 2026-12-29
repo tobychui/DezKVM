@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"net/http"
 
+	"imuslab.com/dezkvm/dezkvmd/mod/auth"
 	"imuslab.com/dezkvm/dezkvmd/mod/dezkvm"
 )
 
@@ -25,7 +27,9 @@ func handleWebRTCOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uuid := r.PathValue("uuid")
-	dezkvmManager.HandleWebRTCOffer(w, r, uuid)
+	// The stream goes on after this request
+	allowed, release := authManager.Follow(context.Background(), authManager.LoginOf(r), func(u *auth.User) bool { return u.May(auth.See, uuid) })
+	dezkvmManager.HandleWebRTCOffer(w, r, uuid, allowed, release)
 }
 
 // handleWebRTCStop closes the active WebRTC session.  POST only.

@@ -19,6 +19,7 @@ import (
 )
 
 // upgrader is used to upgrade HTTP connections to WebSocket connections
+// Requests from other web sites never get here, see security.go
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
@@ -56,9 +57,11 @@ func FindHDMICapturePCMPath() (string, error) {
 	lines := strings.Split(string(out), "\n")
 	for _, line := range lines {
 		lower := strings.ToLower(line)
-		if strings.Contains(lower, "ms2109") || strings.Contains(lower, "ms2130") {
-			// Example line:
+		// The MS2109S has no name, only its USB IDs
+		if strings.Contains(lower, "ms2109") || strings.Contains(lower, "ms2130") || strings.Contains(lower, "0x345f:0x2109") {
+			// Example lines:
 			// card 1: MS2109 [MS2109], device 0: USB Audio [USB Audio]
+			// card 5: U0x345f0x2109 [USB Device 0x345f:0x2109], device 0: USB Audio [USB Audio]
 			parts := strings.Fields(line)
 			var cardNum, devNum string
 			for i := range parts {
@@ -129,13 +132,12 @@ func (i *Instance) AudioFormat() (sampleRate int, channels int) {
 
 // resolveAudioDevice returns the ALSA PCM device file and its hw:X,Y name.
 func (i *Instance) resolveAudioDevice() (pcmdev string, hwdev string, err error) {
+	i.audioMu.Lock()
 	pcmdev = i.Config.AudioDeviceName
+	i.audioMu.Unlock()
 	if pcmdev == "" {
-		// Try finding the HDMI capture card automatically
-		pcmdev, err = FindHDMICapturePCMPath()
-		if err != nil {
-			return "", "", fmt.Errorf("failed to find HDMI capture PCM path: %w", err)
-		}
+		// Never pick another card: it would be the sound of another port unit
+		return "", "", errNoSoundDevice
 	}
 	hwdev, err = pcmDeviceToHW(pcmdev)
 	if err != nil {
@@ -152,6 +154,9 @@ func (i *Instance) resolveAudioDevice() (pcmdev string, hwdev string, err error)
 // The ALSA capture device can only be opened once, so like the video stream
 // there is a single audio consumer: starting a new one (audio websocket or
 // a WebRTC session carrying audio) stops the previous one.
+//
+// If the capture card is lost after the sound was running, the stream goes on
+// as soon as the card is back.
 func (i *Instance) StreamAudioTo(ctx context.Context, fn func(pcm []byte) error) error {
 	if ctx.Err() != nil {
 		return nil // already cancelled: do not take the audio from anyone
@@ -162,9 +167,38 @@ func (i *Instance) StreamAudioTo(ctx context.Context, fn func(pcm []byte) error)
 		log.Println("Another client is already receiving audio, taking over the audio stream...")
 	}
 
+	for wasRunning := false; ; {
+		ran, err := i.recordAudio(ctx, consumer, fn)
+		wasRunning = wasRunning || ran
+		if !wasRunning || !errors.As(err, new(*audioDeviceError)) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-consumer.takeover:
+			return ErrAudioTakenOver
+		case <-time.After(audioRetryInterval):
+		}
+	}
+}
+
+const audioRetryInterval = 2 * time.Second
+
+var errNoSoundDevice = &audioDeviceError{"the capture card has no sound device"}
+
+// audioDeviceError is returned when the sound device cannot be used, unlike
+// errors of whoever receives the sound.
+type audioDeviceError struct{ message string }
+
+func (e *audioDeviceError) Error() string { return e.message }
+
+// recordAudio delivers the sound until the consumer is stopped or the sound
+// device fails. ran tells whether any sound was delivered.
+func (i *Instance) recordAudio(ctx context.Context, consumer *audioConsumer, fn func(pcm []byte) error) (ran bool, err error) {
 	pcmdev, hwdev, err := i.resolveAudioDevice()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// The previous consumer's arecord was killed and reaped above, but the
@@ -172,9 +206,9 @@ func (i *Instance) StreamAudioTo(ctx context.Context, fn func(pcm []byte) error)
 	for retry := 0; alsa_device_occupied(pcmdev) && retry < 10; retry++ {
 		select {
 		case <-ctx.Done():
-			return nil
+			return false, nil
 		case <-consumer.takeover:
-			return ErrAudioTakenOver
+			return false, ErrAudioTakenOver
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
@@ -195,10 +229,10 @@ func (i *Instance) StreamAudioTo(ctx context.Context, fn func(pcm []byte) error)
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("failed to get arecord stdout pipe: %w", err)
+		return false, fmt.Errorf("failed to get arecord stdout pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start arecord: %w", err)
+		return false, fmt.Errorf("failed to start arecord: %w", err)
 	}
 
 	// Kill arecord as soon as the consumer is told to stop, which also
@@ -238,6 +272,7 @@ func (i *Instance) StreamAudioTo(ctx context.Context, fn func(pcm []byte) error)
 		total := pending + n
 		aligned := total - total%frameBytes
 		if aligned > 0 {
+			ran = true
 			if err := fn(buf[:aligned]); err != nil {
 				result = err
 				break
@@ -254,7 +289,7 @@ func (i *Instance) StreamAudioTo(ctx context.Context, fn func(pcm []byte) error)
 				if msg == "" {
 					msg = readErr.Error()
 				}
-				result = fmt.Errorf("audio capture ended: %s", msg)
+				result = &audioDeviceError{"audio capture ended: " + msg}
 			}
 			break
 		}
@@ -264,7 +299,7 @@ func (i *Instance) StreamAudioTo(ctx context.Context, fn func(pcm []byte) error)
 	cmd.Process.Kill()
 	cmd.Wait() // reap arecord so the ALSA device is released
 	log.Println("Audio capture stopped")
-	return result
+	return ran, result
 }
 
 // AudioStreamingHandler streams raw PCM audio over a WebSocket. The
@@ -313,6 +348,7 @@ func (i *Instance) AudioStreamingHandler(w http.ResponseWriter, r *http.Request)
 		case "low":
 			pcm = downsample48kTo16kStereo(pcm) // Downsample to 16kHz stereo
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(watcherTime)) // it may be gone without a word
 		return conn.WriteMessage(websocket.BinaryMessage, pcm)
 	})
 	if err != nil {

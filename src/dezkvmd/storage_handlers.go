@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"path/filepath"
 
+	"imuslab.com/dezkvm/dezkvmd/mod/dezkvm"
 	"imuslab.com/dezkvm/dezkvmd/mod/dezkvm/storage"
 	"imuslab.com/dezkvm/dezkvmd/mod/thumbnails"
 )
@@ -48,17 +48,6 @@ func handleStorageFiles(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleStorageUpload accepts a multipart POST upload.
-// Form fields: "path" (destination directory), "files" (one or more files).
-func handleStorageUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	uuid := r.PathValue("uuid")
-	dezkvmManager.HandleFileManagerUpload(w, r, uuid)
-}
-
 // handleStorageRename renames a file or directory.
 // JSON body: {"path":"...","new_name":"..."}
 func handleStorageRename(w http.ResponseWriter, r *http.Request) {
@@ -81,17 +70,6 @@ func handleStorageMove(w http.ResponseWriter, r *http.Request) {
 	dezkvmManager.HandleFileManagerMove(w, r, uuid)
 }
 
-// handleStorageCopy copies a file or directory.
-// JSON body: {"src":"...","dst":"..."}
-func handleStorageCopy(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	uuid := r.PathValue("uuid")
-	dezkvmManager.HandleFileManagerCopy(w, r, uuid)
-}
-
 // handleStorageDownload serves a file for download.
 // Query param: path=<relative path>
 func handleStorageDownload(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +79,12 @@ func handleStorageDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	uuid := r.PathValue("uuid")
 	dezkvmManager.HandleFileManagerDownload(w, r, uuid)
+}
+
+// handleStorageView sends a file for the file viewer, see storage.ViewFile.
+// Query param: path=<relative path>
+func handleStorageView(w http.ResponseWriter, r *http.Request) {
+	dezkvmManager.HandleFileManagerView(w, r, r.PathValue("uuid"))
 }
 
 // handleStorageUnmount flushes pending writes and unmounts the mass storage
@@ -119,7 +103,11 @@ func handleStorageUnmount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := targetInstance.UnmountMassStorage(); err != nil {
-		http.Error(w, "Failed to unmount: "+err.Error(), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if dezkvm.IsDriveBusy(err) {
+			status = http.StatusConflict
+		}
+		http.Error(w, "The drive was not unmounted: "+err.Error(), status)
 		return
 	}
 
@@ -164,11 +152,10 @@ func handleStorageThumbnail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve against the mount point.  CleanPath rejects anything that would
-	// escape the drive, so the renderer never sees an unvalidated path.
-	srcPath, err := storage.CleanPath(mountPoint, relPath)
+	// Rejects anything that would lead out of the drive
+	srcPath, err := storage.FilePath(mountPoint, relPath)
 	if err != nil {
-		http.Error(w, "Invalid path", http.StatusBadRequest)
+		http.Error(w, "No preview available", http.StatusNotFound)
 		return
 	}
 
@@ -200,7 +187,7 @@ func handleStorageThumbnail(w http.ResponseWriter, r *http.Request) {
 	// keep them for the lifetime of the page.
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
-	http.ServeFile(w, r, filepath.Clean(cachePath))
+	http.ServeFile(w, r, cachePath)
 }
 
 // handleStorageFormatPreview returns the partition layout that would result
@@ -268,26 +255,5 @@ func handleISOWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dezkvmManager.HandleISOWriteStart(w, r, uuid, isoPath)
-}
-
-// handleISOWriteUpload streams an uploaded image directly onto the mass
-// storage device (multipart POST, fields: "size" (optional) then "iso").
-func handleISOWriteUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	uuid := r.PathValue("uuid")
-	dezkvmManager.HandleISOWriteUpload(w, r, uuid)
-}
-
-// handleISOWriteStatus returns the progress of the current / last image write.
-func handleISOWriteStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	uuid := r.PathValue("uuid")
-	dezkvmManager.HandleISOWriteStatus(w, r, uuid)
+	dezkvmManager.HandleISOWriteStart(w, r, uuid, isoPath, authManager.UserOf(r).NameOrNone())
 }

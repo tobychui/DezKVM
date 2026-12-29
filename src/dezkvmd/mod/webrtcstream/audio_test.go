@@ -239,7 +239,6 @@ func TestSessionSendsOpusAudio(t *testing.T) {
 	session, answer, err := StartSession(idleFrames{}, browser.LocalDescription().SDP, Options{
 		Backend:          videnc.BackendSoftware,
 		BitrateKbps:      500,
-		STUNServers:      []string{},
 		Audio:            audio,
 		AudioBitrateKbps: 64,
 	})

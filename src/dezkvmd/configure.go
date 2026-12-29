@@ -1,139 +1,105 @@
 package main
 
 import (
-	"encoding/json"
+	"fmt"
 	"log"
-	"os"
 	"time"
 
 	"imuslab.com/dezkvm/dezkvmd/mod/kvmhid"
 )
 
-type UsbKvmConfig struct {
-	ListeningAddress        string
-	USBKVMDevicePath        string
-	AuxMCUDevicePath        string
-	VideoCaptureDevicePath  string
-	AudioCaptureDevicePath  string
-	CaptureResolutionWidth  int
-	CaptureResolutionHeight int
-	CaptureResolutionFPS    int
-	USBKVMBaudrate          int
-	AuxMCUBaudrate          int
-}
+/*
+	configure.go
 
-var (
-	/* Internal variables for USB-KVM mode only */
-	usbKVM              *kvmhid.Controller
-	defaultUsbKvmConfig = &UsbKvmConfig{
-		ListeningAddress:        ":9000",
-		USBKVMDevicePath:        "/dev/ttyUSB0",
-		AuxMCUDevicePath:        "/dev/ttyACM0",
-		VideoCaptureDevicePath:  "/dev/video0",
-		AudioCaptureDevicePath:  "/dev/snd/pcmC1D0c",
-		CaptureResolutionWidth:  1920,
-		CaptureResolutionHeight: 1080,
-		CaptureResolutionFPS:    25,
-		USBKVMBaudrate:          115200,
-		AuxMCUBaudrate:          115200,
-	}
+	Command line tools for the CH9329 keyboard chip. dezkvmd must not be
+	running, and -device selects the chip if there is more than one.
+*/
+
+const (
+	factoryBaudRate = 9600
+	workingBaudRate = 115200
+	chipTries       = 3
 )
 
-func loadUsbKvmConfig() (*UsbKvmConfig, error) {
-	if _, err := os.Stat(USB_KVM_CFG_PATH); os.IsNotExist(err) {
-		file, err := os.OpenFile(USB_KVM_CFG_PATH, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0775)
-		if err != nil {
-			return nil, err
-		}
-
-		// Save default config as JSON
-		enc := json.NewEncoder(file)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(defaultUsbKvmConfig); err != nil {
-			file.Close()
-			return nil, err
-		}
-		file.Close()
-		return defaultUsbKvmConfig, nil
+// openChip connects to the chip. baud 0 means the given default.
+func openChip(device string, baud, defaultBaud int) (*kvmhid.Controller, error) {
+	if baud == 0 {
+		baud = defaultBaud
 	}
-
-	// Load config from file
-	file, err := os.Open(USB_KVM_CFG_PATH)
-	if err != nil {
-		return nil, err
-	}
-
-	cfg := &UsbKvmConfig{}
-	dec := json.NewDecoder(file)
-	if err := dec.Decode(cfg); err != nil {
-		file.Close()
-		return nil, err
-	}
-	file.Close()
-	return cfg, nil
-}
-
-func SetupHIDCommunication(config *UsbKvmConfig) error {
-	// Initiate the HID controller
-	usbKVM = kvmhid.NewHIDController(&kvmhid.Config{
-		PortName:          config.USBKVMDevicePath,
-		BaudRate:          config.USBKVMBaudrate,
+	log.Printf("Using the keyboard chip on %s at %d baud (choose another one with -device and -baud)\n", device, baud)
+	chip := kvmhid.NewHIDController(&kvmhid.Config{
+		PortName:          device,
+		BaudRate:          baud,
 		ScrollSensitivity: 0x01, // Set mouse scroll sensitivity
 	})
-
-	//Start the HID controller
-	err := usbKVM.Connect()
-	if err != nil {
-		log.Fatal(err)
+	if err := chip.Connect(); err != nil {
+		return nil, fmt.Errorf("cannot open %s: %w", device, err)
 	}
+	return chip, nil
+}
 
-	time.Sleep(1 * time.Second) // Wait for the controller to initialize
-	log.Println("Updating chip baudrate to 115200...")
-	//Configure the HID controller
-	for i := 0; i < 3; i++ {
-		err = usbKVM.ConfigureChipTo115200()
-		if err != nil {
-			log.Fatalf("Failed to configure chip baudrate: %v", err)
-			time.Sleep(1 * time.Second)
-		} else {
-			break
+// tryChip repeats a command that the chip sometimes misses.
+func tryChip(what string, command func() error) error {
+	var err error
+	for i := 1; i <= chipTries; i++ {
+		time.Sleep(time.Second) // Wait for the chip to be ready
+		if err = command(); err == nil {
+			return nil
 		}
+		log.Printf("Attempt %d of %d to %s failed: %v\n", i, chipTries, what, err)
 	}
+	return fmt.Errorf("failed to %s: %w", what, err)
+}
 
+// configureChip prepares a new chip: 115200 baud and the USB properties.
+func configureChip(device string, baud int) error {
+	chip, err := openChip(device, baud, factoryBaudRate)
+	if err != nil {
+		return err
+	}
+	defer chip.Close()
+	log.Printf("Updating chip baudrate to %d...\n", workingBaudRate)
+	if err := tryChip("set the baud rate", chip.ConfigureChipTo115200); err != nil {
+		return err
+	}
+	return writeChipProperties(chip)
+}
+
+// updateChipProperties writes only the USB properties.
+func updateChipProperties(device string, baud int) error {
+	chip, err := openChip(device, baud, workingBaudRate)
+	if err != nil {
+		return err
+	}
+	defer chip.Close()
+	return writeChipProperties(chip)
+}
+
+func writeChipProperties(chip *kvmhid.Controller) error {
 	log.Println("Setting chip USB device properties...")
-	time.Sleep(2 * time.Second) // Wait for the controller to initialize
-	_, err = usbKVM.WriteChipProperties()
+	err := tryChip("write the USB properties", func() error {
+		_, err := chip.WriteChipProperties()
+		return err
+	})
 	if err != nil {
-		log.Fatalf("Failed to write chip properties: %v", err)
 		return err
 	}
-
 	log.Println("Configuration command sent. Unplug the device and plug it back in to apply the changes.")
 	return nil
 }
 
-func UpdateChipProperties(config *UsbKvmConfig, setMode int) error {
-	// Initiate the HID controller
-	usbKVM = kvmhid.NewHIDController(&kvmhid.Config{
-		PortName:          config.USBKVMDevicePath,
-		BaudRate:          config.USBKVMBaudrate,
-		ScrollSensitivity: 0x01, // Set mouse scroll sensitivity
-	})
-
-	//Start the HID controller
-	err := usbKVM.Connect()
+// printChipConfiguration shows the current configuration of the chip.
+func printChipConfiguration(device string, baud int) error {
+	chip, err := openChip(device, baud, workingBaudRate)
 	if err != nil {
-		log.Fatal(err)
-	}
-
-	log.Println("Updating chip USB device properties...")
-	time.Sleep(2 * time.Second) // Wait for the controller to initialize
-	_, err = usbKVM.WriteChipProperties()
-	if err != nil {
-		log.Fatalf("Failed to write chip properties: %v", err)
 		return err
 	}
-
-	log.Println("Configuration command sent. Unplug the device and plug it back in to apply the changes.")
-	return nil
+	defer chip.Close()
+	return tryChip("read the configuration", func() error {
+		data, err := chip.GetChipCurrentConfiguration()
+		if err == nil {
+			fmt.Printf("Current Chip Configuration: %x\n", data)
+		}
+		return err
+	})
 }

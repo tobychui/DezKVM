@@ -25,7 +25,7 @@ func (c *Controller) ConfigureChipTo115200() error {
 	time.Sleep(1 * time.Second) // Wait for a second before sending the command
 	// Prepare the command to set the new configuration
 	setCmd := append([]byte{0x57, 0xAB, 0x00, 0x09, 0x32}, currentConfig[:50]...)
-	setCmd = append(setCmd, calcChecksum(setCmd[:len(setCmd)-1]))
+	setCmd = append(setCmd, calcChecksum(setCmd))
 
 	resp, err := c.transact(setCmd, 0x09, hidConfigReplyTimeout)
 	if err != nil {
@@ -57,7 +57,7 @@ func (c *Controller) ConfigureChipToMode2() error {
 	time.Sleep(1 * time.Second) // Wait for a second before sending the command
 	// Prepare the command to set the new configuration
 	setCmd := append([]byte{0x57, 0xAB, 0x00, 0x09, 0x32}, currentConfig[:50]...)
-	setCmd = append(setCmd, calcChecksum(setCmd[:len(setCmd)-1]))
+	setCmd = append(setCmd, calcChecksum(setCmd))
 	resp, err := c.transact(setCmd, 0x09, hidConfigReplyTimeout)
 	if err != nil {
 		fmt.Printf("Error waiting for reply: %v\n", err)

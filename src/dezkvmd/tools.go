@@ -18,11 +18,7 @@ func handle_debug_tool() error {
 			return err
 		}
 	case "list-usbkvm-json":
-		result, err := dezkvm.DiscoverUsbKvmSubtree()
-		if err != nil {
-			return err
-		}
-		jsonData, err := json.MarshalIndent(result, "", "  ")
+		jsonData, err := json.MarshalIndent(dezkvm.Discover(), "", "  ")
 		if err != nil {
 			return err
 		}
@@ -33,10 +29,7 @@ func handle_debug_tool() error {
 			return err
 		}
 	case "list-usbkvm":
-		err := list_usb_kvm_devcies()
-		if err != nil {
-			return err
-		}
+		list_usb_kvm_devcies()
 	default:
 		return fmt.Errorf("please specify a valid tool with -tool option")
 	}
@@ -57,7 +50,7 @@ func run_dependency_precheck() error {
 
 	// Dependencies of the mass-storage format tool. These are only needed when
 	// the format feature is used, so a missing tool is a warning, not an error.
-	storageTools := []string{"lsblk", "parted", "partprobe", "mkfs.vfat", "mkfs.exfat", "mkfs.ext4", "mkfs.ntfs"}
+	storageTools := []string{"lsblk", "wipefs", "parted", "partprobe", "mkfs.vfat", "mkfs.exfat", "mkfs.ext4", "mkfs.ntfs"}
 	for _, tool := range storageTools {
 		if _, err := exec.LookPath(tool); err != nil {
 			log.Printf("Warning: %s not found in PATH; the USB format tool may not work for all filesystems\n", tool)
@@ -71,24 +64,26 @@ func run_dependency_precheck() error {
 	return nil
 }
 
-// list_usb_kvm_devcies lists all discovered USB KVM devices and their associated sub-devices
-func list_usb_kvm_devcies() error {
-	result, err := dezkvm.DiscoverUsbKvmSubtree()
-	if err != nil {
-		return err
-	}
-	for i, dev := range result {
-		log.Printf("USB KVM Device Tree %d:\n", i)
-		log.Printf(" - USB KVM Device: %s\n", dev.USBKVMDevicePath)
-		log.Printf(" - Aux MCU Device: %s\n", dev.AuxMCUDevicePath)
-		for _, cap := range dev.VideoDevicePaths {
-			log.Printf(" - Video Capture Device: %s\n", cap)
+// list_usb_kvm_devcies lists all port units and their devices
+func list_usb_kvm_devcies() {
+	units := dezkvm.Discover()
+	log.Printf("%d port unit(s) found\n", len(units))
+	for _, u := range units {
+		id := u.UUID
+		if id == "" {
+			id = "unknown, its AUX chip did not answer (is dezkvmd running?)"
 		}
-		for _, snd := range dev.AlsaDevicePaths {
-			log.Printf(" - ALSA Device: %s\n", snd)
+		log.Printf("Port unit at USB %s, UUID %s\n", u.Hub, id)
+		for _, part := range []struct{ name, device string }{
+			{"Keyboard chip", u.Serial.Name}, {"AUX chip", u.AUX.Name}, {"Video", u.Video.Name},
+			{"Sound", u.Sound.Name}, {"USB drive", u.Disk.Name},
+		} {
+			if part.device == "" {
+				part.device = "not found"
+			}
+			log.Printf(" - %s: %s\n", part.name, part.device)
 		}
 	}
-	return nil
 }
 
 // list_all_audio_devices lists all available audio capture devices

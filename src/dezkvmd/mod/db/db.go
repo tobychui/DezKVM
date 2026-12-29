@@ -1,132 +1,195 @@
 package db
 
-import (
-	"sync"
+/*
+	db - the one settings file of dezkvmd (config/dezkvm.db)
 
-	"github.com/boltdb/bolt"
+	A bbolt database whose values are all JSON, grouped in buckets. bbolt locks
+	the file, so only one process can have it open at a time.
+*/
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"go.etcd.io/bbolt"
+	berrors "go.etcd.io/bbolt/errors"
 )
 
-// DB wraps a BoltDB instance and provides bucket-based key-value operations.
-// It includes a RWMutex for safe concurrent access.
+// ErrInUse is returned by Open when another process has the file open.
+var ErrInUse = errors.New("the settings file is in use, most likely by a running dezkvmd")
+
+// Contents is a set of buckets with their keys and JSON values.
+type Contents map[string]map[string]json.RawMessage
+
+// DB is an open settings file. It is safe for concurrent use.
 type DB struct {
-	db *bolt.DB
-	mu sync.RWMutex
+	db *bbolt.DB
 }
 
-// NewDB opens a new BoltDB database at the given path.
-func NewDB(path string) (*DB, error) {
-	db, err := bolt.Open(path, 0600, nil)
-	if err != nil {
-		return nil, err
+// Open opens the settings file, creating it if needed. It waits up to
+// lockTimeout for another process to let go of it.
+func Open(path string, lockTimeout time.Duration) (*DB, error) {
+	b, err := bbolt.Open(path, 0600, &bbolt.Options{Timeout: lockTimeout})
+	if errors.Is(err, berrors.ErrTimeout) {
+		return nil, fmt.Errorf("%s: %w", path, ErrInUse)
 	}
-	return &DB{db: db}, nil
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	return &DB{db: b}, nil
 }
 
-// NewBucket creates a new bucket if it doesn't exist.
-func (d *DB) NewBucket(id string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.db.Update(func(tx *bolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists([]byte(id))
+// Close closes the file.
+func (d *DB) Close() error {
+	return d.db.Close()
+}
+
+// Put stores value as JSON under key.
+func (d *DB) Put(bucket, key string, value any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
 		return err
-	})
-}
-
-// RemoveBucket deletes a bucket.
-func (d *DB) RemoveBucket(id string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.db.Update(func(tx *bolt.Tx) error {
-		return tx.DeleteBucket([]byte(id))
-	})
-}
-
-// BucketExists checks if a bucket exists.
-func (d *DB) BucketExists(id string) bool {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	var exists bool
-	d.db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(id))
-		exists = b != nil
-		return nil
-	})
-	return exists
-}
-
-// KeyExists checks if a key exists in a bucket.
-func (d *DB) KeyExists(bucketID, key string) bool {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	var exists bool
-	d.db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(bucketID))
-		if b != nil {
-			v := b.Get([]byte(key))
-			exists = v != nil
-		}
-		return nil
-	})
-	return exists
-}
-
-// Write sets a key-value pair in a bucket, creating the bucket if it doesn't exist.
-func (d *DB) Write(bucketID, key string, value []byte) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.db.Update(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists([]byte(bucketID))
+	}
+	return d.db.Update(func(tx *bbolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(bucket))
 		if err != nil {
 			return err
 		}
-		return b.Put([]byte(key), value)
+		return b.Put([]byte(key), raw)
 	})
 }
 
-// Read gets the value for a key in a bucket.
-func (d *DB) Read(bucketID, key string) ([]byte, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	var value []byte
-	err := d.db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(bucketID))
-		if b != nil {
-			value = b.Get([]byte(key))
+// Change stores all values as JSON and removes the keys in one step.
+func (d *DB) Change(bucket string, values map[string]any, remove ...string) error {
+	raw := make(map[string][]byte, len(values))
+	for key, value := range values {
+		var err error
+		if raw[key], err = json.Marshal(value); err != nil {
+			return err
+		}
+	}
+	return d.db.Update(func(tx *bbolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(bucket))
+		if err != nil {
+			return err
+		}
+		for key, value := range raw {
+			if err := b.Put([]byte(key), value); err != nil {
+				return err
+			}
+		}
+		for _, key := range remove {
+			if err := b.Delete([]byte(key)); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
-	return value, err
 }
 
-// Delete removes a key from a bucket.
-func (d *DB) Delete(bucketID, key string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(bucketID))
-		if b != nil {
-			return b.Delete([]byte(key))
+// Get reads the value of key into value and reports whether the key exists.
+func (d *DB) Get(bucket, key string, value any) (bool, error) {
+	found := false
+	err := d.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte(bucket))
+		if b == nil {
+			return nil
+		}
+		raw := b.Get([]byte(key))
+		if raw == nil {
+			return nil
+		}
+		found = true
+		return json.Unmarshal(raw, value)
+	})
+	return found, err
+}
+
+// Delete removes the keys. Missing keys are not an error.
+func (d *DB) Delete(bucket string, keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	return d.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte(bucket))
+		if b == nil {
+			return nil
+		}
+		for _, key := range keys {
+			if err := b.Delete([]byte(key)); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
 }
 
-// List iterates over all key-value pairs in a bucket using the provided walker function.
-func (d *DB) List(bucketID string, walker func(key, value []byte) error) error {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(bucketID))
+// Each calls fn for every key of the bucket, in key order. fn must not
+// change the database.
+func (d *DB) Each(bucket string, fn func(key string, value json.RawMessage) error) error {
+	return d.db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte(bucket))
 		if b == nil {
 			return nil
 		}
 		return b.ForEach(func(k, v []byte) error {
-			return walker(k, v)
+			// k and v are only valid inside the transaction
+			return fn(string(k), append(json.RawMessage(nil), v...))
 		})
 	})
 }
 
-// Close closes the underlying BoltDB database.
-func (d *DB) Close() error {
-	return d.db.Close()
+// Export returns a consistent copy of the buckets.
+func (d *DB) Export(buckets []string) (Contents, error) {
+	out := Contents{}
+	err := d.db.View(func(tx *bbolt.Tx) error {
+		for _, name := range buckets {
+			values := map[string]json.RawMessage{}
+			out[name] = values
+			b := tx.Bucket([]byte(name))
+			if b == nil {
+				continue
+			}
+			if err := b.ForEach(func(k, v []byte) error {
+				values[string(k)] = append(json.RawMessage(nil), v...)
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// Import replaces the buckets in contents and empties the buckets in clear,
+// all or nothing. Other buckets stay as they are.
+func (d *DB) Import(contents Contents, clear ...string) error {
+	return d.db.Update(func(tx *bbolt.Tx) error {
+		reset := func(name string) (*bbolt.Bucket, error) {
+			if err := tx.DeleteBucket([]byte(name)); err != nil && !errors.Is(err, berrors.ErrBucketNotFound) {
+				return nil, err
+			}
+			return tx.CreateBucket([]byte(name))
+		}
+		for _, name := range clear {
+			if _, err := reset(name); err != nil {
+				return err
+			}
+		}
+		for name, values := range contents {
+			b, err := reset(name)
+			if err != nil {
+				return err
+			}
+			for key, value := range values {
+				if err := b.Put([]byte(key), value); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }

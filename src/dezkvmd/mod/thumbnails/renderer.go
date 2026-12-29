@@ -33,7 +33,7 @@ var ErrNotRenderable = errors.New("no thumbnail renderer for this file type")
 // thumbable types in www/js/file-icons.js -- the browser only asks for
 // previews of files it believes are renderable.
 var (
-	audioFormats = []string{".mp3", ".ogg", ".flac"}
+	audioFormats = []string{".mp3", ".ogg", ".oga", ".opus", ".flac", ".m4a"}
 	imageFormats = []string{".png", ".jpeg", ".jpg", ".webp"}
 	videoFormats = []string{".mkv", ".mp4", ".webm", ".ogv", ".avi", ".rmvb"}
 	gcodeFormats = []string{".gcode", ".gco"}

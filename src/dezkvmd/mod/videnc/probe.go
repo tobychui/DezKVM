@@ -51,7 +51,7 @@ func DetectBackends() []BackendInfo {
 			{Backend: BackendIntelVAAPI, Label: "Intel iGPU (VA-API)", Available: intelOK, Detail: intelDetail},
 			{Backend: BackendRockchipMPP, Label: "Rockchip MPP hardware encoder", Available: rkOK, Detail: rkDetail, Hint: rkHint},
 			{Backend: BackendV4L2M2M, Variant: VariantRaspberryPi, Label: "V4L2 M2M — Raspberry Pi", Available: rpiOK, Detail: rpiDetail},
-			{Backend: BackendV4L2M2M, Variant: VariantOrangePi, Label: "V4L2 M2M — Orange Pi", Available: opiOK, Detail: opiDetail},
+			{Backend: BackendV4L2M2M, Variant: VariantOrangePi, Label: "V4L2 M2M — Orange Pi", Available: opiOK, Detail: opiDetail, Hint: cedrusHint()},
 			{Backend: BackendSoftware, Label: "Software (ffmpeg libx264)", Available: swOK, Detail: swDetail},
 		}
 	})
@@ -97,6 +97,26 @@ func ffmpegBinHasDecoder(bin, name string) bool {
 	}
 	ffmpegDecodersMu.Unlock()
 	return strings.Contains(list, " "+name+" ")
+}
+
+var (
+	ffmpegVsyncMu    sync.Mutex
+	ffmpegVsyncCache = map[string]bool{}
+)
+
+// ffmpegBinNeedsVsync reports whether bin only knows -vsync, the name of
+// -fps_mode before ffmpeg 5.1.
+func ffmpegBinNeedsVsync(bin string) bool {
+	ffmpegVsyncMu.Lock()
+	defer ffmpegVsyncMu.Unlock()
+	if old, ok := ffmpegVsyncCache[bin]; ok {
+		return old
+	}
+	out, err := exec.Command(bin, "-hide_banner", "-h", "long").Output()
+	help := string(out)
+	old := err == nil && strings.Contains(help, "-vsync") && !strings.Contains(help, "-fps_mode")
+	ffmpegVsyncCache[bin] = old
+	return old
 }
 
 // ffmpegHasEncoder checks the ffmpeg found in PATH
@@ -219,13 +239,19 @@ func v4l2m2mAvailable(variant Variant) (bool, string) {
 	if ok, detail := ffmpegInstalled(); !ok {
 		return false, detail
 	}
+	if dev := cedrusEncoderDevice(); dev != "" {
+		if variant == VariantRaspberryPi {
+			return false, "this board has an Allwinner encoder, use the Orange Pi option"
+		}
+		return cedrusAvailable(dev)
+	}
 	if !ffmpegHasEncoder("h264_v4l2m2m") {
 		return false, "ffmpeg was built without h264_v4l2m2m support"
 	}
 	dev, err := findM2MEncoderDevice()
 	if err != nil {
 		if variant == VariantOrangePi {
-			return false, "no V4L2 M2M H.264 encoder device found (some Allwinner SoCs has no mainline encoder driver; the Cedrus driver is decode-only)"
+			return false, "no V4L2 M2M H.264 encoder device found (the standard Allwinner cedrus driver can only decode)"
 		}
 		return false, "no V4L2 M2M H.264 encoder device found"
 	}

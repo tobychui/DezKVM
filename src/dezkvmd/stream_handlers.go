@@ -3,7 +3,11 @@ package main
 import (
 	"log"
 	"net/http"
+	"slices"
 
+	"imuslab.com/dezkvm/dezkvmd/mod/auth"
+	"imuslab.com/dezkvm/dezkvmd/mod/dezkvm"
+	"imuslab.com/dezkvm/dezkvmd/mod/keymap"
 	"imuslab.com/dezkvm/dezkvmd/mod/usbcapture"
 	"imuslab.com/dezkvm/dezkvmd/mod/utils"
 )
@@ -21,10 +25,20 @@ func handleAudioStream(w http.ResponseWriter, r *http.Request) {
 	dezkvmManager.HandleAudioStreams(w, r, instanceUUID)
 }
 
-// handleHIDEvents handles HID events for a specific instance
+// handleHIDEvents is the keyboard and mouse connection of a page
 func handleHIDEvents(w http.ResponseWriter, r *http.Request) {
-	instanceUUID := r.PathValue("uuid")
-	dezkvmManager.HandleHIDEvents(w, r, instanceUUID)
+	instanceUUID, u := r.PathValue("uuid"), authManager.UserOf(r)
+	if u == nil {
+		return // logged out just now
+	}
+	note(u, instanceUUID, "Opened the port", "")
+	// The page connects again when its user may do something else now
+	who := personOf(u, instanceUUID)
+	ctx, release := authManager.Follow(r.Context(), authManager.LoginOf(r), func(u *auth.User) bool { return personOf(u, instanceUUID) == who })
+	defer release()
+	dezkvmManager.HandleHIDEvents(w, r.WithContext(ctx), instanceUUID, who, func(from string) {
+		note(u, instanceUUID, "Took over keyboard and mouse from "+from, "")
+	})
 }
 
 // handleMassStorageSwitch switches mass storage between KVM and remote
@@ -53,13 +67,19 @@ func handleMassStorageSwitch(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleListInstances lists all available instances
+// handleListInstances lists the port units the user may see, or with ?need=
+// only those where the user has this permission
 func handleListInstances(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
-		dezkvmManager.HandleListInstances(w, r)
-	} else {
+	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
+	u, need := authManager.UserOf(r), auth.Permission(r.URL.Query().Get("need"))
+	list := visiblePorts(u)
+	if need != "" {
+		list = slices.DeleteFunc(list, func(p dezkvm.PortView) bool { return !u.May(need, p.UUID) })
+	}
+	respondJSON(w, http.StatusOK, list)
 }
 
 // handleGetSupportedResolutions returns supported resolutions for an instance
@@ -141,6 +161,11 @@ func handleReconnectCapture(w http.ResponseWriter, r *http.Request) {
 	}
 	instanceUUID := r.PathValue("uuid")
 	dezkvmManager.HandleReconnectCapture(w, r, instanceUUID)
+}
+
+// handleLayouts lists the keyboard layouts
+func handleLayouts(w http.ResponseWriter, r *http.Request) {
+	respondJSON(w, http.StatusOK, keymap.Layouts)
 }
 
 // handlePreferences handles GET/POST for instance preferences

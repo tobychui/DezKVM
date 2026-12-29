@@ -20,6 +20,10 @@ import (
 	"fmt"
 )
 
+// errJPEGSampling marks frames that are well-formed, but use a chroma layout
+// that only a software decoder supports.
+var errJPEGSampling = errors.New("unsupported chroma layout")
+
 // checkBaselineJPEG returns an error when b is not a well-formed baseline
 // (or extended sequential) JPEG with a layout the Rockchip decoder supports.
 func checkBaselineJPEG(b []byte) error {
@@ -103,10 +107,10 @@ func checkSOF(seg []byte) error {
 		y := seg[7]
 		cb, cr := seg[10], seg[13]
 		if cb != 0x11 || cr != 0x11 {
-			return fmt.Errorf("unsupported chroma sampling 0x%02X/0x%02X", cb, cr)
+			return fmt.Errorf("%w: chroma sampling 0x%02X/0x%02X", errJPEGSampling, cb, cr)
 		}
 		if y != 0x11 && y != 0x21 && y != 0x22 {
-			return fmt.Errorf("unsupported luma sampling 0x%02X", y)
+			return fmt.Errorf("%w: luma sampling 0x%02X", errJPEGSampling, y)
 		}
 		return nil
 	}

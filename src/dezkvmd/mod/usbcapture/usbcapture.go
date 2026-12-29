@@ -3,7 +3,7 @@ package usbcapture
 import (
 	"fmt"
 	"os"
-	"time"
+	"slices"
 )
 
 // NewInstance creates a new video capture instance
@@ -43,19 +43,15 @@ func NewInstance(config *Config) (*Instance, error) {
 		Config:               config,
 		Capturing:            false,
 		SupportedResolutions: formatInfo,
-
-		// Videos
-		camera:     nil,
-		pixfmt:     0,
-		width:      0,
-		height:     0,
-		streamInfo: "",
 	}, nil
 }
 
 // GetStreamInfo returns the stream information string
 func (i *Instance) GetStreamInfo() string {
-	return i.streamInfo
+	if info := i.streamInfo.Load(); info != nil {
+		return *info
+	}
+	return ""
 }
 
 // IsCapturing checks if the camera is currently capturing video
@@ -63,15 +59,90 @@ func (i *Instance) IsCapturing() bool {
 	return i.Capturing
 }
 
+// Watched reports whether somebody gets the video right now.
+func (i *Instance) Watched() bool { return i.watchers.Load() > 0 }
+
 // IsAudioStreaming checks if the audio is currently being captured
 func (i *Instance) IsAudioStreaming() bool {
 	return i.audioStreaming.Load()
 }
 
+// RefreshFormats reads the supported resolutions again, for a capture card
+// that was replaced by another one.
+func (i *Instance) RefreshFormats() error {
+	formats, err := GetV4L2FormatInfo(i.Config.VideoDeviceName)
+	if err != nil {
+		return fmt.Errorf("failed to get video device format info: %w", err)
+	}
+	if len(formats) == 0 {
+		return fmt.Errorf("no supported formats found for device %s", i.Config.VideoDeviceName)
+	}
+	i.capMu.Lock()
+	i.SupportedResolutions = formats
+	i.capMu.Unlock()
+	return nil
+}
+
+// Supports reports whether the capture card offers the resolution.
+func (i *Instance) Supports(res CaptureResolution) bool {
+	i.capMu.Lock()
+	defer i.capMu.Unlock()
+	return offers(i.SupportedResolutions, res)
+}
+
+// Closest returns what the capture card offers instead of a resolution that it
+// does not support. At 1080p the MS2109 has 25 pictures per second, but not 50,
+// and the MS2109S the other way round.
+func (i *Instance) Closest(want CaptureResolution) CaptureResolution {
+	i.capMu.Lock()
+	defer i.capMu.Unlock()
+	return closest(i.SupportedResolutions, want)
+}
+
+// mjpegSizes returns the sizes for MJPEG, the only format that is captured.
+// The others have rates of their own.
+func mjpegSizes(formats []FormatInfo) []SizeInfo {
+	for _, format := range formats {
+		if format.Format == "MJPG" {
+			return format.Sizes
+		}
+	}
+	return nil
+}
+
+func offers(formats []FormatInfo, res CaptureResolution) bool {
+	for _, size := range mjpegSizes(formats) {
+		if size.Width == res.Width && size.Height == res.Height && slices.Contains(size.FPS, res.FPS) {
+			return true
+		}
+	}
+	return false
+}
+
+// closest looks for the nearest size first, then for the nearest rate, the
+// higher one of two. It returns want if there is nothing to choose from.
+func closest(formats []FormatInfo, want CaptureResolution) CaptureResolution {
+	distance := func(a, b int) int { return max(a-b, b-a) }
+	best, bestSize, bestRate := want, -1, 0
+	for _, size := range mjpegSizes(formats) {
+		away := distance(size.Width, want.Width) + distance(size.Height, want.Height)
+		for _, fps := range size.FPS {
+			rate := distance(fps, want.FPS)
+			if !usableRate(fps) || bestSize >= 0 && (away > bestSize || away == bestSize && (rate > bestRate || rate == bestRate && fps < best.FPS)) {
+				continue
+			}
+			best, bestSize, bestRate = CaptureResolution{size.Width, size.Height, fps}, away, rate
+		}
+	}
+	return best
+}
+
+// usableRate leaves out what is too slow to work with, and 60 pictures per
+// second, which Chrome cannot show as MJPEG.
+func usableRate(fps int) bool { return fps >= 10 && fps < 60 }
+
 // Close closes the camera device and releases resources
 func (i *Instance) Close() error {
-	// Always stop, even with no camera right now: the supervisor may be waiting
-	// for a lost device to come back and must not outlive the instance.
 	i.StopVideoCapture()
 	i.StopAudioStreaming()
 	return nil
@@ -79,13 +150,16 @@ func (i *Instance) Close() error {
 
 // GetSupportedResolutions returns the supported resolutions of the capture device
 func (i *Instance) GetSupportedResolutions() []FormatInfo {
+	i.capMu.Lock()
+	supported := i.SupportedResolutions
+	i.capMu.Unlock()
 	var filtered []FormatInfo
-	for _, res := range i.SupportedResolutions {
+	for _, res := range supported {
 		var filteredSizes []SizeInfo
 		for _, size := range res.Sizes {
 			var filteredFPS []int
 			for _, fps := range size.FPS {
-				if fps >= 10 && fps < 60 {
+				if usableRate(fps) {
 					filteredFPS = append(filteredFPS, fps)
 				}
 			}
@@ -105,51 +179,4 @@ func (i *Instance) GetSupportedResolutions() []FormatInfo {
 		}
 	}
 	return filtered
-}
-
-// ChangeResolution stops the current capture, changes the resolution, and restarts the capture
-func (i *Instance) ChangeResolution(newResolution *CaptureResolution) error {
-	if newResolution == nil {
-		return fmt.Errorf("new resolution cannot be nil")
-	}
-
-	// Validate that the new resolution is supported
-	resolutionIsSupported, err := deviceSupportResolution(i.Config.VideoDeviceName, newResolution)
-	if err != nil {
-		return fmt.Errorf("failed to validate resolution: %w", err)
-	}
-	if !resolutionIsSupported {
-		return fmt.Errorf("resolution %dx%d @ %d fps is not supported by this device",
-			newResolution.Width, newResolution.Height, newResolution.FPS)
-	}
-
-	// Stop the audio streaming if active
-	i.StopAudioStreaming()
-
-	// Stop the current capture
-	err = i.StopVideoCapture()
-	if err != nil {
-		return fmt.Errorf("failed to stop capture: %w", err)
-	}
-
-	// Additional delay to ensure device is fully released
-	time.Sleep(500 * time.Millisecond)
-
-	// Start capture with the new resolution, retry up to 3 times
-	for attempt := 0; attempt < 3; attempt++ {
-		err = i.StartVideoCapture(newResolution)
-		if err == nil {
-			break
-		}
-		if attempt < 2 {
-			// Sometime shared video buffer devices need a bit more time to reinitialize
-			fmt.Println("Error: ", err, " - Retrying to start capture with new resolution...")
-			time.Sleep(500 * time.Millisecond) // Additional delay between retries
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("failed to start capture with new resolution after 3 attempts: %w", err)
-	}
-
-	return nil
 }

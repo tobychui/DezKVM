@@ -42,7 +42,7 @@
     // is streaming video at the same time.
     const THUMBABLE = {};
     ['png', 'jpeg', 'jpg', 'webp',                              // image.go
-     'mp3', 'ogg', 'flac',                                      // audio.go (cover art)
+     'mp3', 'ogg', 'oga', 'opus', 'flac', 'm4a',                // audio.go (cover art)
      'mkv', 'mp4', 'webm', 'ogv', 'avi', 'rmvb',                // video.go (needs ffmpeg)
      'gcode', 'gco',                                            // gcode.go (slicer preview)
      'arw', 'cr2', 'dng', 'nef', 'raf', 'orf',                  // raw.go (embedded JPEG)

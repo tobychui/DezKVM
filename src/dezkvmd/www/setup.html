@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en" data-page-theme="{{.pageTheme}}">
+<head>
+    <meta charset="UTF-8">
+    <title>DezKVM | Set up</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" type="image/png" href="/favicon.png">
+    <link rel="stylesheet" href="/css/dez-ui.css">
+    <link rel="stylesheet" href="/css/login.css">
+</head>
+<body>
+    <script src="/js/theme.js"></script>
+    <!-- Shown until the first user exists. Works without internet access. -->
+    <div class="login-container">
+        <img src="img/font_logo.svg" alt="DezKVM" style="width: 150px; margin-bottom: 1rem;">
+
+        <form id="userForm">
+            <p class="setup-text">Welcome! Create your user. It may do everything on this host.</p>
+            <div class="field">
+                <label for="username">User name</label>
+                <input type="text" id="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+            </div>
+            <div class="field">
+                <label for="password">Password</label>
+                <input type="password" id="password" autocomplete="new-password" required>
+                <small>At least 4 characters, spaces are fine. Use a long one if others can reach this page.</small>
+            </div>
+            <div class="field">
+                <label for="password2">Password again</label>
+                <input type="password" id="password2" autocomplete="new-password" required>
+            </div>
+            <div class="field">
+                <label for="hostName">Name of this host</label>
+                <input type="text" id="hostName" autocomplete="off" required>
+                <small>Shown at the top of the page, for example "Server rack".</small>
+            </div>
+            <button class="ui primary button" type="submit" style="justify-content:center;">Finish</button>
+        </form>
+
+        <div class="error-message" id="errorMsg" role="alert"></div>
+    </div>
+    <script>
+        const el = id => document.getElementById(id);
+
+        function showError(text) {
+            el('errorMsg').textContent = text || '';
+            el('errorMsg').style.display = text ? 'block' : 'none';
+        }
+
+        // Sends a request and returns the answer, or throws an Error with a text for the user
+        async function api(method, url, body) {
+            let resp;
+            try {
+                resp = await fetch(url, {
+                    method: method,
+                    headers: body ? { 'Content-Type': 'application/json' } : {},
+                    body: body ? JSON.stringify(body) : undefined
+                });
+            } catch (e) {
+                throw new Error('The host cannot be reached.');
+            }
+            const answer = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(answer.error || 'Something went wrong (' + resp.status + ').');
+            return answer;
+        }
+
+        function onSubmit(form, action) {
+            form.addEventListener('submit', async function (e) {
+                e.preventDefault();
+                const button = form.querySelector('button[type="submit"]');
+                showError('');
+                button.disabled = true;
+                try {
+                    await action();
+                } catch (err) {
+                    showError(err.message);
+                }
+                button.disabled = false;
+            });
+        }
+
+        onSubmit(el('userForm'), async function () {
+            if (el('password').value !== el('password2').value) {
+                el('password2').focus();
+                throw new Error('The two passwords are different.');
+            }
+            await api('POST', '/api/v1/setup', {
+                username: el('username').value,
+                password: el('password').value,
+                host_name: el('hostName').value
+            });
+            window.location.href = '/';
+        });
+
+        api('GET', '/api/v1/setup').then(function (state) {
+            if (!state.needed) window.location.href = '/';
+            el('hostName').value = state.host_name || '';
+        }).catch(err => showError(err.message));
+    </script>
+</body>
+</html>

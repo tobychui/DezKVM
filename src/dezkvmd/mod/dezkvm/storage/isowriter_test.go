@@ -2,14 +2,37 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"imuslab.com/dezkvm/dezkvmd/mod/winusb"
 )
 
-// writeTestImage runs a full Begin + WriteImage cycle against a regular file
+type counter struct {
+	steps            []string
+	written, checked int64
+}
+
+func (c *counter) Step(step, _ string) { c.steps = append(c.steps, step) }
+func (c *counter) Wrote(n int64)       { c.written += n }
+func (c *counter) Checked(n int64)     { c.checked += n }
+
+func openTestDisk(t *testing.T, path string) *os.File {
+	t.Helper()
+	f, err := OpenDisk(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+// writeTestImage writes an image to a regular file
 // standing in for the block device and returns the resulting device content.
 func writeTestImage(t *testing.T, imageSize int, deviceSize int) ([]byte, []byte) {
 	t.Helper()
@@ -25,23 +48,12 @@ func writeTestImage(t *testing.T, imageSize int, deviceSize int) ([]byte, []byte
 		t.Fatal(err)
 	}
 
-	job := NewISOWriteJob()
-	if err := job.Begin("test.iso", int64(imageSize)); err != nil {
-		t.Fatal(err)
+	progress := &counter{}
+	if kind, err := WriteImage(context.Background(), openTestDisk(t, devicePath), bytes.NewReader(image), progress); err != nil || kind != winusb.Raw {
+		t.Fatalf("WriteImage failed: %s %v", kind, err)
 	}
-	if err := job.WriteImage(devicePath, bytes.NewReader(image)); err != nil {
-		t.Fatalf("WriteImage failed: %v", err)
-	}
-
-	status := job.Status()
-	if status.State != ISOWriteStateDone {
-		t.Fatalf("expected state done, got %s (%s)", status.State, status.Message)
-	}
-	if status.WrittenB != int64(imageSize) {
-		t.Fatalf("expected %d bytes written, got %d", imageSize, status.WrittenB)
-	}
-	if status.VerifiedB != int64(imageSize) {
-		t.Fatalf("expected %d bytes verified, got %d", imageSize, status.VerifiedB)
+	if progress.written != int64(imageSize) || progress.checked != int64(imageSize) || len(progress.steps) != 3 {
+		t.Fatalf("expected %d bytes written and checked, got %+v", imageSize, progress)
 	}
 
 	device, err := os.ReadFile(devicePath)
@@ -100,18 +112,33 @@ func TestWriteImageSmall(t *testing.T) {
 	}
 }
 
-// TestWriteImageRejectsConcurrent ensures a second Begin fails while a job runs.
-func TestWriteImageRejectsConcurrent(t *testing.T) {
-	job := NewISOWriteJob()
-	if err := job.Begin("a.iso", 10); err != nil {
+// TestWriteImageCancel stops in the middle.
+func TestWriteImageCancel(t *testing.T) {
+	devicePath := filepath.Join(t.TempDir(), "device.bin")
+	if err := os.WriteFile(devicePath, nil, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := job.Begin("b.iso", 10); err == nil {
-		t.Fatal("expected second Begin to fail while job is running")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	stop := errors.New("stop")
+	endless := readerFunc(func(p []byte) (int, error) { return len(p), nil })
+	progress := &cancelAfter{cancel: func() { cancel(stop) }}
+	if _, err := WriteImage(ctx, openTestDisk(t, devicePath), endless, progress); !errors.Is(err, stop) || progress.written != 3*isoWriteBufferSize {
+		t.Errorf("%v after %d bytes", err, progress.written)
 	}
-	job.Abort(os.ErrClosed)
-	if err := job.Begin("c.iso", 10); err != nil {
-		t.Fatalf("Begin after Abort should succeed, got: %v", err)
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+type cancelAfter struct {
+	counter
+	cancel func()
+}
+
+func (c *cancelAfter) Wrote(n int64) {
+	if c.counter.Wrote(n); c.written == 3*isoWriteBufferSize {
+		c.cancel()
 	}
 }
 
@@ -133,15 +160,9 @@ func TestVerifyDetectsCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	job := NewISOWriteJob()
-	if err := job.Begin("test.iso", int64(imageSize)); err != nil {
-		t.Fatal(err)
-	}
-	job.addWritten(int64(imageSize))
-
 	srcHash := sha256.New()
 	srcHash.Write(image)
-	if err := job.verifyPhase(devicePath, srcHash); err == nil {
+	if err := verifyPhase(context.Background(), openTestDisk(t, devicePath), int64(imageSize), srcHash, &counter{}); err == nil {
 		t.Fatal("expected verification to detect the corrupted byte")
 	}
 }

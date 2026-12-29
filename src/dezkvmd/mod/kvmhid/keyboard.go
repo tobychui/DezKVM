@@ -254,6 +254,20 @@ func javaScriptKeycodeToHIDOpcode(keycode uint8) uint8 {
 	}
 
 	switch keycode {
+	// Keys that only some keyboards have, by numbers that www/js/input.js
+	// uses for them
+	case 21:
+		return 0x88 // Katakana/Hiragana
+	case 28:
+		return 0x8A // Henkan
+	case 29:
+		return 0x8B // Muhenkan
+	case 193:
+		return 0x87 // next to the right Shift, in Japan and Brazil
+	case 226:
+		return 0x64 // next to the left Shift, in Europe
+	case 255:
+		return 0x89 // the yen sign, in Japan
 	case 8:
 		return 0x2A // Backspace
 	case 9:

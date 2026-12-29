@@ -54,7 +54,9 @@ func (c *Controller) StartMouseJiggler() {
 				} else {
 					dx = 0xFF - jigglerMoveAmount
 				}
+				c.inputMu.Lock()
 				c.MouseMoveRelative(dx, 0, 0)
+				c.inputMu.Unlock()
 				moveRight = !moveRight
 			}
 		}

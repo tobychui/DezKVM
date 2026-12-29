@@ -124,7 +124,7 @@ html, body {
 #ft-sidechip:hover { background: var(--dez-surface-2); border-color: var(--dez-border); }
 #ft-sidechip .ft-dot {
     width: 7px; height: 7px; border-radius: 50%;
-    background: var(--dez-text-sub2);
+    background: var(--dez-text-sub);
     flex-shrink: 0;
 }
 #ft-sidechip.kvm .ft-dot    { background: var(--dez-green); }
@@ -301,7 +301,13 @@ html, body {
 
 /* --------------------------------------------------------- list view */
 
-#ft-table { width: 100%; border-collapse: collapse; }
+/* Long names are cut, so that the other columns always fit. A small window
+   leaves out the type and then the date, see the end of this file. */
+#ft-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+#ft-table th.ft-col-size { width: 84px; }
+#ft-table th.ft-col-date { width: 134px; }
+#ft-table th.ft-col-type { width: 104px; }
+#ft-table th.ft-col-act { width: 92px; }
 #ft-table thead th {
     position: sticky;
     top: 0;
@@ -326,7 +332,7 @@ html, body {
     font-size: 9px;
 }
 #ft-table thead th.sorted .ft-sort-arrow { opacity: 0.8; }
-#ft-table tbody tr { cursor: default; }
+#ft-table tbody tr { cursor: pointer; }
 #ft-table tbody tr:hover { background: var(--dez-surface-2); }
 #ft-table tbody tr.selected { background: var(--dez-accent-soft); }
 #ft-table td {
@@ -340,6 +346,7 @@ html, body {
     gap: 9px;
     min-width: 0;
 }
+.ft-cell-name > svg { flex-shrink: 0; }
 .ft-cell-name .ft-name-text {
     overflow: hidden;
     white-space: nowrap;
@@ -347,11 +354,13 @@ html, body {
 }
 .ft-col-size, .ft-col-date, .ft-col-type {
     color: var(--dez-text-sub);
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
     font-size: 12px;
 }
 .ft-col-size { text-align: right; }
-.ft-col-act { text-align: right; white-space: nowrap; width: 92px; }
+.ft-col-act { text-align: right; white-space: nowrap; }
 .ft-rowbtn {
     display: inline-flex;
     align-items: center;
@@ -383,7 +392,7 @@ html, body {
     padding: 10px 6px 9px;
     border: 1px solid transparent;
     border-radius: 10px;
-    cursor: default;
+    cursor: pointer;
     text-align: center;
 }
 .ft-tile:hover { background: var(--dez-surface-2); }
@@ -475,32 +484,6 @@ html, body {
 }
 #ft-bottom .ft-spacer { flex: 1; }
 
-/* Upload progress strip, replaces the selection text while uploading */
-#ft-progress {
-    display: none;
-    align-items: center;
-    gap: 8px;
-    flex: 1;
-    font-size: 12px;
-    color: var(--dez-text-sub);
-}
-#ft-progress.shown { display: flex; }
-#ft-progress .ft-bar {
-    flex: 1;
-    max-width: 220px;
-    height: 5px;
-    border-radius: 3px;
-    background: var(--dez-surface-2);
-    overflow: hidden;
-}
-#ft-progress .ft-bar > i {
-    display: block;
-    height: 100%;
-    width: 0;
-    background: var(--dez-accent);
-    transition: width 0.15s;
-}
-
 /* ------------------------------------------------------------- modals */
 
 .ft-field { margin-bottom: 10px; }
@@ -524,28 +507,21 @@ html, body {
 }
 .ft-input:focus { border-color: var(--dez-accent); }
 
-/* Key/value table used by the device information modal */
-.ft-kv { width: 100%; border-collapse: collapse; }
-.ft-kv td { padding: 6px 0; border-bottom: 1px solid var(--dez-border); font-size: 12.5px; }
-.ft-kv tr:last-child td { border-bottom: none; }
-.ft-kv td:first-child { color: var(--dez-text-sub); white-space: nowrap; padding-right: 16px; }
-.ft-kv td:last-child { text-align: right; word-break: break-all; }
-
-/* Usage meter in the device information modal */
-.ft-meter {
-    height: 7px;
-    border-radius: 4px;
-    background: var(--dez-surface-2);
-    overflow: hidden;
-    margin: 4px 0 6px;
-}
-.ft-meter > i { display: block; height: 100%; background: var(--dez-accent); }
-.ft-meter.high > i { background: var(--dez-orange); }
-.ft-meter.full > i { background: var(--dez-red); }
-
 /* Destination folder picker (move / copy) */
+.ft-picker-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+#ft-picker-path { flex: 1; min-width: 0; font-size: 12.5px; overflow-wrap: anywhere; }
+#ft-picker-create { display: flex; gap: 8px; margin-bottom: 8px; }
+#ft-picker-create[hidden] { display: none; }
+#ft-picker-away p, #ft-picker-ask p { margin: 0 0 10px; line-height: 1.45; }
+#ft-picker-ask ul { margin: 0 0 12px; padding-left: 18px; max-height: 150px; overflow-y: auto; overflow-wrap: anywhere; color: var(--dez-text-sub); font-size: 0.93em; }
+#ft-picker-ask fieldset { margin: 0 0 14px; padding: 0; border: none; }
+#ft-picker-error { margin: 10px 0 0; color: var(--dez-red); overflow-wrap: anywhere; }
+#ft-picker-error:empty { display: none; }
+.ft-check { display: flex; align-items: center; gap: 8px; padding: 5px 0; cursor: pointer; }
+#ft-picker-hand { margin-top: 8px; }
+.ft-check[hidden] { display: none; }
 #ft-picker-list {
-    max-height: 240px;
+    height: 200px;
     overflow-y: auto;
     border: 1px solid var(--dez-border);
     border-radius: 8px;
@@ -567,3 +543,18 @@ html, body {
     cursor: pointer;
 }
 .ft-picker-row:hover { background: var(--dez-surface-2); }
+.ft-picker-note { padding: 10px; color: var(--dez-text-sub); }
+
+/* ---------------------------------------------------- small windows */
+@media (max-width: 760px) {
+    #ft-table .ft-col-type { display: none; }
+}
+@media (max-width: 660px) {
+    #ft-sidebar { display: none; }
+    .ft-btn[title] > span { display: none; }
+}
+@media (max-width: 520px) {
+    #ft-table .ft-col-date { display: none; }
+    #ft-toolbar { flex-wrap: wrap; }
+    #ft-pathbar { min-width: 150px; }
+}

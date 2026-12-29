@@ -1,17 +1,15 @@
 #!/bin/bash
 
 # -----------------------------------------------------------------------------
-# Script to start dezkvmd in config chip mode for CH9329 configuration.
+# Writes the USB properties of a CH9329 keyboard chip that already runs at
+# 115200 baud (see configure_chip.sh for a new chip).
 #
-# This script is intended for use with newly soldered CH9329 chips, which have
-# a default baudrate of 9600. It allows setting the chip's default baudrate to
-# 115200, enabling higher speed for keyboard and mouse virtual machine operation.
+# Stop dezkvmd first (sudo systemctl stop dezkvmd), it uses the same serial port.
 #
-# The configuration port used here is shared with the USB KVM mode, as defined
-# in the config/usbkvm.json file.
+# Usage: ./update_chip_properties.sh [serial device]      (default /dev/ttyUSB0)
 #
 # Author: toby@aroz.org
 #
 # License: GPLv3
 # -----------------------------------------------------------------------------
-sudo ./dezkvmd -mode=updateprop
+sudo ./dezkvmd -mode=updateprop -device="${1:-/dev/ttyUSB0}"

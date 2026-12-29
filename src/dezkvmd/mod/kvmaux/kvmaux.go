@@ -236,6 +236,13 @@ func (c *AuxMcu) readByteBefore(deadline time.Time) (byte, error) {
 	}
 }
 
+// Firmware returns the version that the chip reported at the start.
+func (c *AuxMcu) Firmware() string {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return fmt.Sprintf("%d.%d", c.firmware.VersionMajor, c.firmware.VersionMinor)
+}
+
 // Ping returns the firmware and protocol version
 func (c *AuxMcu) Ping() (FirmwareInfo, error) {
 	reply, err := c.transact(cmdPing, nil, auxDefaultDeadline)

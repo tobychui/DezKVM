@@ -3,20 +3,26 @@ package storage
 /*
 	filemanager.go
 
-	Provides file-system operations (list, create, upload, delete, rename, move,
-	copy, download) scoped to a root directory. All user-supplied paths are
-	sanitised by CleanPath to prevent path-traversal attacks.
+	Lists, creates, deletes, renames, moves and sends the files of a drive. All
+	of it goes through os.Root: a drive may come with symbolic links that lead
+	to files of this host, and those must not be followed. Copying is done by
+	mod/filecopy, uploads by mod/driveupload.
 */
 
 import (
 	"errors"
-	"io"
-	"mime/multipart"
+	"fmt"
+	"io/fs"
+	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"imuslab.com/dezkvm/dezkvmd/mod/driveupload"
+	"imuslab.com/dezkvm/dezkvmd/mod/filecopy"
 )
 
 // FileEntry represents a single entry returned by ListDir.
@@ -28,36 +34,25 @@ type FileEntry struct {
 	Mode    string    `json:"mode"`
 }
 
-// CleanPath resolves and validates a user-supplied relative path against rootDir
-// to prevent path-traversal attacks. It returns the absolute path only when it
-// is guaranteed to remain inside rootDir; otherwise it returns an error.
-func CleanPath(rootDir, relPath string) (string, error) {
-	root, err := filepath.Abs(rootDir)
-	if err != nil {
-		return "", err
-	}
+var (
+	errNotAFile = errors.New("this is not a file")
+	errNotOurs  = errors.New("the files on this drive belong to another Linux system, they can only be read here")
+)
 
-	// Convert any forward-slash separators and clean the joined path.
-	joined := filepath.Join(root, filepath.FromSlash(relPath))
-	clean := filepath.Clean(joined)
-
-	// Require the resolved path to equal root or be directly under it.
-	// Adding the separator prevents "/root-extra" from matching "/root".
-	if clean != root && !strings.HasPrefix(clean, root+string(filepath.Separator)) {
-		return "", errors.New("path traversal detected: path is outside root directory")
-	}
-
-	return clean, nil
-}
-
-// ListDir returns the directory entries at relPath inside rootDir.
+// ListDir returns the entries of a folder of the drive.
 func ListDir(rootDir, relPath string) ([]FileEntry, error) {
-	absPath, err := CleanPath(rootDir, relPath)
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return nil, err
 	}
-
-	entries, err := os.ReadDir(absPath)
+	defer root.Close()
+	name := filecopy.Clean(relPath)
+	folder, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer folder.Close()
+	entries, err := folder.ReadDir(-1)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +60,7 @@ func ListDir(rootDir, relPath string) ([]FileEntry, error) {
 	result := make([]FileEntry, 0, len(entries))
 	for _, e := range entries {
 		info, err := e.Info()
-		if err != nil {
+		if err != nil || name == "." && e.Name() == driveupload.Folder {
 			continue
 		}
 		result = append(result, FileEntry{
@@ -79,184 +74,125 @@ func ListDir(rootDir, relPath string) ([]FileEntry, error) {
 	return result, nil
 }
 
-// CreateFile creates an empty file at relPath inside rootDir, creating any
-// intermediate directories. Returns an error if the file already exists.
+// CreateFile creates an empty file and the folders that lead to it. It fails
+// if the file exists already.
 func CreateFile(rootDir, relPath string) error {
-	absPath, err := CleanPath(rootDir, relPath)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0750); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(absPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0640)
-	if err != nil {
-		return err
-	}
-	return f.Close()
-}
-
-// CreateDir creates the directory (and any needed parents) at relPath inside rootDir.
-func CreateDir(rootDir, relPath string) error {
-	absPath, err := CleanPath(rootDir, relPath)
-	if err != nil {
-		return err
-	}
-	return os.MkdirAll(absPath, 0750)
-}
-
-// Delete removes the file or directory at relPath inside rootDir.
-// Directory removal is recursive. The root directory itself cannot be deleted.
-func Delete(rootDir, relPath string) error {
-	absPath, err := CleanPath(rootDir, relPath)
-	if err != nil {
-		return err
-	}
-	root, _ := filepath.Abs(rootDir)
-	if absPath == root {
-		return errors.New("cannot delete root directory")
-	}
-	return os.RemoveAll(absPath)
-}
-
-// Rename renames the entry at relPath to newName (bare filename, no separators).
-func Rename(rootDir, relPath, newName string) error {
-	if strings.ContainsAny(newName, `/\`) {
-		return errors.New("new name must not contain path separators")
-	}
-	absPath, err := CleanPath(rootDir, relPath)
-	if err != nil {
-		return err
-	}
-	newAbs := filepath.Join(filepath.Dir(absPath), newName)
-	// Validate the renamed path still resides inside root.
-	root, _ := filepath.Abs(rootDir)
-	if newAbs != root && !strings.HasPrefix(newAbs, root+string(filepath.Separator)) {
-		return errors.New("path traversal detected in new name")
-	}
-	return os.Rename(absPath, newAbs)
-}
-
-// Move moves the entry at srcRelPath to dstRelPath inside rootDir,
-// creating any intermediate destination directories.
-func Move(rootDir, srcRelPath, dstRelPath string) error {
-	srcAbs, err := CleanPath(rootDir, srcRelPath)
-	if err != nil {
-		return err
-	}
-	dstAbs, err := CleanPath(rootDir, dstRelPath)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dstAbs), 0750); err != nil {
-		return err
-	}
-	return os.Rename(srcAbs, dstAbs)
-}
-
-// Copy copies the file or directory tree at srcRelPath to dstRelPath inside rootDir.
-func Copy(rootDir, srcRelPath, dstRelPath string) error {
-	srcAbs, err := CleanPath(rootDir, srcRelPath)
-	if err != nil {
-		return err
-	}
-	dstAbs, err := CleanPath(rootDir, dstRelPath)
-	if err != nil {
-		return err
-	}
-	return copyPath(srcAbs, dstAbs)
-}
-
-func copyPath(src, dst string) error {
-	info, err := os.Stat(src)
-	if err != nil {
-		return err
-	}
-	if info.IsDir() {
-		return copyDir(src, dst)
-	}
-	return copyFile(src, dst)
-}
-
-func copyDir(src, dst string) error {
-	if err := os.MkdirAll(dst, 0750); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(src)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if err := copyPath(
-			filepath.Join(src, e.Name()),
-			filepath.Join(dst, e.Name()),
-		); err != nil {
+	return change(rootDir, relPath, func(root *os.Root, name string) error {
+		if err := root.MkdirAll(path.Dir(name), 0750); err != nil {
 			return err
 		}
-	}
-	return nil
+		f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0640)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	})
 }
 
-func copyFile(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0750); err != nil {
-		return err
+// CreateDir creates a folder and the folders that lead to it.
+func CreateDir(rootDir, relPath string) error {
+	return change(rootDir, relPath, func(root *os.Root, name string) error { return root.MkdirAll(name, 0750) })
+}
+
+// Delete removes a file or a folder with everything in it.
+func Delete(rootDir, relPath string) error {
+	return change(rootDir, relPath, (*os.Root).RemoveAll)
+}
+
+// change runs an action on a file or folder, but never on the whole drive.
+func change(rootDir, relPath string, action func(root *os.Root, name string) error) error {
+	name := filecopy.Clean(relPath)
+	if name == "." {
+		return errors.New("this needs a file or folder, not the whole drive")
 	}
-	in, err := os.Open(src)
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return err
 	}
-	defer in.Close()
-
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0640)
-	if err != nil {
-		return err
+	defer root.Close()
+	if err = action(root, name); errors.Is(err, fs.ErrPermission) {
+		return errNotOurs // for example ext4, which knows owners
 	}
-	defer out.Close()
-
-	_, err = io.Copy(out, in)
 	return err
 }
 
-// UploadFile writes the content from fh to relPath inside rootDir, creating any
-// intermediate directories. The caller is responsible for closing fh.
-func UploadFile(rootDir, relPath string, fh multipart.File) error {
-	absPath, err := CleanPath(rootDir, relPath)
-	if err != nil {
-		return err
+// Rename gives a file or folder another name in the same folder.
+func Rename(rootDir, relPath, newName string) error {
+	if strings.ContainsAny(newName, `/\`) || newName == "." || newName == ".." {
+		return errors.New("the new name must not contain slashes")
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0750); err != nil {
-		return err
-	}
-	out, err := os.OpenFile(absPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0640)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	_, err = io.Copy(out, fh)
-	return err
+	return change(rootDir, relPath, func(root *os.Root, name string) error {
+		return move(root, name, path.Join(path.Dir(name), newName))
+	})
 }
 
-// ServeFile writes the file at relPath to w as an HTTP download response.
-// Returns an error if the path is a directory or cannot be opened.
+// Move moves a file or folder to another place on the same drive.
+func Move(rootDir, srcRelPath, dstRelPath string) error {
+	return change(rootDir, srcRelPath, func(root *os.Root, name string) error {
+		target := filecopy.Clean(dstRelPath)
+		if err := root.MkdirAll(path.Dir(target), 0750); err != nil {
+			return err
+		}
+		return move(root, name, target)
+	})
+}
+
+// move never replaces anything.
+func move(root *os.Root, from, to string) error {
+	before, err := root.Lstat(from)
+	if err != nil {
+		return err
+	}
+	// On FAT, "a" and "A" are the same file, which may get the other name
+	if old, err := root.Lstat(to); err == nil && !os.SameFile(before, old) {
+		return fmt.Errorf("%s exists already", path.Base(to))
+	}
+	return root.Rename(from, to)
+}
+
+// FilePath returns the full path of a file on the drive for programs that
+// open it themselves.
+func FilePath(rootDir, relPath string) (string, error) {
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	name := filecopy.Clean(relPath)
+	if _, err := statFile(root, name); err != nil {
+		return "", err
+	}
+	return filepath.Abs(filepath.Join(rootDir, filepath.FromSlash(name)))
+}
+
+func statFile(root *os.Root, name string) (fs.FileInfo, error) {
+	info, err := root.Stat(name)
+	if err == nil && !info.Mode().IsRegular() {
+		return nil, errNotAFile
+	}
+	return info, err
+}
+
+// ServeFile sends the file at relPath for the browser to save it. ViewFile is
+// for looking at it.
 func ServeFile(rootDir, relPath string, w http.ResponseWriter, r *http.Request) error {
-	absPath, err := CleanPath(rootDir, relPath)
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(absPath)
+	defer root.Close()
+	name := filecopy.Clean(relPath)
+	info, err := statFile(root, name)
 	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		return errors.New("cannot download a directory")
-	}
-	f, err := os.Open(absPath)
+	f, err := root.Open(name)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-
-	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(name)}))
+	http.ServeContent(w, r, "", info.ModTime(), f)
 	return nil
 }

@@ -2,7 +2,9 @@ package kvmhid
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"time"
 
@@ -26,7 +28,7 @@ func NewHIDController(config *Config) *Controller {
 		hidState:          defaultHidState,
 		writeQueue:        make(chan []byte, 32),
 		incomingDataQueue: make(chan []byte, 1024),
-		readCloseChan:     make(chan bool),
+		closed:            make(chan struct{}),
 		lastActivityTime:  time.Now(),
 	}
 }
@@ -46,9 +48,11 @@ func (c *Controller) Connect() error {
 	// Make sure the CH9329 actually answers at the configured baud rate.
 	// A newly soldered chip still runs at its factory default of 9600 baud,
 	// in which case every command would time out.
-	if !probeBaudRate(c.Config.PortName, c.Config.BaudRate) {
-		if c.Config.BaudRate != fallbackBaudRate && probeBaudRate(c.Config.PortName, fallbackBaudRate) {
-			log.Printf("Warning: CH9329 on %s answers at %d baud instead of %d. Using %d baud for now, run ./configure_chip.sh to switch the chip to %d baud for better responsiveness\n",
+	open := SerialPort(c.Config.PortName)
+	answers := func(baud int) bool { ok, _ := probe(open, baud); return ok }
+	if !answers(c.Config.BaudRate) {
+		if c.Config.BaudRate != fallbackBaudRate && answers(fallbackBaudRate) {
+			log.Printf("Warning: CH9329 on %s answers at %d baud instead of %d. Using %d baud for now. Set the chip up for %d baud in the developer settings, or with ./configure_chip.sh\n",
 				c.Config.PortName, fallbackBaudRate, c.Config.BaudRate, fallbackBaudRate, c.Config.BaudRate)
 			c.Config.BaudRate = fallbackBaudRate
 		} else {
@@ -58,54 +62,11 @@ func (c *Controller) Connect() error {
 	}
 
 	// Open the serial port
-	config := &tserial.Config{
-		Name:        c.Config.PortName,
-		Baud:        c.Config.BaudRate,
-		Size:        8,
-		Parity:      tserial.ParityNone,
-		ReadTimeout: time.Millisecond * 500,
-	}
-
-	port, err := tserial.OpenPort(config)
+	port, err := open(c.Config.BaudRate, readTimeout)
 	if err != nil {
 		return err
 	}
-
-	c.serialPort = port
-	// Start reading from the serial port
-	go func() {
-		buf := make([]byte, 1024)
-		for {
-			select {
-			case <-c.readCloseChan:
-				return
-			default:
-				n, err := port.Read(buf)
-				if err != nil {
-					continue
-				}
-				if n > 0 {
-					// Copy the data, buf is reused by the next read
-					data := make([]byte, n)
-					copy(data, buf[:n])
-					c.incomingDataQueue <- data
-				}
-			}
-		}
-	}()
-
-	//Create a loop to write to the serial port
-	c.serialRunning = true
-	go func() {
-		for {
-			data := <-c.writeQueue
-			_, err := port.Write(data)
-			if err != nil {
-				log.Println(err.Error())
-				return
-			}
-		}
-	}()
+	c.Attach(port)
 
 	// Not all remote machines are on at the time of hid initiation
 	// we can safely ignore the error here
@@ -114,9 +75,100 @@ func (c *Controller) Connect() error {
 	return nil
 }
 
+// Attach uses a serial port that is already open.
+func (c *Controller) Attach(port io.ReadWriteCloser) {
+	c.serialPort = port
+	c.serialRunning = true
+	go c.readLoop(port)
+	go c.writeLoop(port)
+}
+
+const (
+	readTimeout = 500 * time.Millisecond
+	// A port whose device is gone reports "no data" at once instead of after
+	// readTimeout. That many times in a row means the device is lost.
+	maxInstantReads = 10
+)
+
+// readLoop reads from the serial port until it is closed or the device is lost.
+func (c *Controller) readLoop(port io.Reader) {
+	buf := make([]byte, 1024)
+	instantReads := 0
+	for {
+		start := time.Now()
+		n, err := port.Read(buf)
+		if n > 0 {
+			instantReads = 0
+			// Copy the data, buf is reused by the next read
+			data := append([]byte(nil), buf[:n]...)
+			select {
+			case c.incomingDataQueue <- data:
+			case <-c.closed:
+				return
+			}
+			continue
+		}
+		select {
+		case <-c.closed:
+			return
+		default:
+		}
+		if err != nil && err != io.EOF {
+			c.fail(fmt.Errorf("reading from the keyboard chip: %w", err))
+			return
+		}
+		if time.Since(start) > readTimeout/2 {
+			instantReads = 0 // nothing arrived, that is normal
+			continue
+		}
+		if instantReads++; instantReads >= maxInstantReads {
+			c.fail(errors.New("the keyboard chip was disconnected"))
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// writeLoop writes the queued packets until the port is closed or the device
+// is lost.
+func (c *Controller) writeLoop(port io.Writer) {
+	for {
+		select {
+		case <-c.closed:
+			return
+		case data := <-c.writeQueue:
+			if _, err := port.Write(data); err != nil {
+				c.fail(fmt.Errorf("writing to the keyboard chip: %w", err))
+				return
+			}
+		}
+	}
+}
+
+// fail ends the controller. Only the first error counts.
+func (c *Controller) fail(err error) {
+	c.closeOnce.Do(func() {
+		c.err = err
+		close(c.closed)
+	})
+}
+
+// Done is closed when the controller stopped working, either because the
+// device was lost (see Err) or because of Close.
+func (c *Controller) Done() <-chan struct{} { return c.closed }
+
+// Err tells why the controller stopped. It is nil after Close, and must only
+// be called once Done is closed.
+func (c *Controller) Err() error { return c.err }
+
 func (c *Controller) Send(data []byte) error {
 	if !c.serialRunning {
 		return fmt.Errorf("serial port is not running")
+	}
+	select {
+	case <-c.closed:
+		return fmt.Errorf("the keyboard chip is disconnected")
+	default:
 	}
 	select {
 	case c.writeQueue <- data:
@@ -176,6 +228,8 @@ func (c *Controller) waitForReply(cmdByte byte, timeout time.Duration) ([]byte, 
 				}
 				// Reply to an earlier command, ignore it
 			}
+		case <-c.closed:
+			return nil, fmt.Errorf("the keyboard chip is disconnected")
 		case <-timer.C:
 			return nil, fmt.Errorf("timeout waiting for reply")
 		}
@@ -215,30 +269,30 @@ func splitPackets(buf []byte) ([][]byte, []byte) {
 	}
 }
 
-// probeBaudRate checks whether a CH9329 on portName answers GET_INFO at baud
-func probeBaudRate(portName string, baud int) bool {
-	port, err := tserial.OpenPort(&tserial.Config{
-		Name:        portName,
-		Baud:        baud,
-		Size:        8,
-		Parity:      tserial.ParityNone,
-		ReadTimeout: 100 * time.Millisecond,
-	})
+// probeTime is how long a chip has for an answer. At 1200 baud it needs 170 ms.
+var probeTime = 300 * time.Millisecond
+
+// probe checks whether a CH9329 answers GET_INFO at this speed. The error is
+// about the serial port.
+func probe(open Opener, baud int) (bool, error) {
+	port, err := open(baud, 100*time.Millisecond)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer port.Close()
-	_ = port.Flush()
+	if serial, ok := port.(*tserial.Port); ok {
+		_ = serial.Flush()
+	}
 
 	cmd := []byte{0x57, 0xAB, 0x00, 0x01, 0x00, 0x00} // CMD_GET_INFO
 	cmd[5] = calcChecksum(cmd[:5])
 	tmp := make([]byte, 64)
 	for attempt := 0; attempt < 2; attempt++ {
 		if _, err := port.Write(cmd); err != nil {
-			return false
+			return false, err
 		}
 		var buf []byte
-		deadline := time.Now().Add(300 * time.Millisecond)
+		deadline := time.Now().Add(probeTime)
 		for time.Now().Before(deadline) {
 			n, _ := port.Read(tmp)
 			if n == 0 {
@@ -249,18 +303,20 @@ func probeBaudRate(portName string, baud int) bool {
 			packets, buf = splitPackets(buf)
 			for _, pkt := range packets {
 				if pkt[3] == 0x81 {
-					return true
+					return true, nil
 				}
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
+// Close stops the controller and disconnects its websockets, so the pages
+// connect again to whatever comes next.
 func (c *Controller) Close() {
 	c.StopMouseJiggler()
-	c.serialRunning = false
-	c.readCloseChan <- true
+	c.fail(nil)
+	c.dropClients()
 	if c.serialPort != nil {
 		done := make(chan struct{})
 		go func() {

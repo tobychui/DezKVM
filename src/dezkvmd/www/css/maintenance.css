@@ -1,11 +1,12 @@
 /*
-    maintenance.css — Maintenance mode view of the shell (index.html)
-    Live tiles, usage charts, process table, host power controls.
-    Logic: js/maintenance.js
+    maintenance.css — the numbers of the host: live tiles, usage charts and
+    the table of processes, for the pages and the Hosts panel of the viewer.
+    Also what is in the dialogs, and the list of activity.
+    Logic: js/page-health.js, js/host-stats.js and js/charts.js
 */
 
 /* Chart and status colours (validated categorical slots 1-2, see
-   js/maintenance.js); dark steps for the dark surface */
+   js/charts.js); dark steps for the dark surface */
 .mt-root {
     --mt-series-1: #2a78d6;
     --mt-series-2: #eb6834;
@@ -22,30 +23,11 @@ body.dez-dark .mt-root {
     --mt-axis: #45454b;
 }
 
-#maintenance {
-    position: absolute;
-    inset: 0;
-    overflow-y: auto;
-    background: var(--dez-bg);
-}
-.mt-inner {
-    max-width: 1180px;
-    margin: 0 auto;
-    padding: 34px 26px 60px;
-}
-.mt-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 16px;
-    flex-wrap: wrap;
-}
-.mt-hostline { margin-bottom: 22px; }
 
 /* ---------------------------------------------------------- tiles */
 .mt-tiles {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
     gap: 14px;
 }
 .mt-tile {
@@ -81,6 +63,7 @@ body.dez-dark .mt-root {
     color: var(--dez-text-sub);
     margin-top: 6px;
     line-height: 1.4;
+    white-space: pre-line;
     overflow-wrap: anywhere;
 }
 
@@ -162,13 +145,15 @@ body.dez-dark .mt-root {
 }
 .mt-link:hover { text-decoration: underline; }
 
+.v-switch.mt-range button { padding: 5px 12px; white-space: nowrap; }
+
 /* ---------------------------------------------------------- charts */
 .mt-charts {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
     gap: 14px;
 }
-.mt-chart { position: relative; min-height: 236px; }
+.mt-chart { position: relative; min-height: calc(var(--mt-chart, 210px) + 26px); }
 .mt-chart.refreshing svg { opacity: 0.6; }
 .mt-chart svg { display: block; width: 100%; overflow: visible; }
 .mt-chart svg:focus { outline: none; }
@@ -181,6 +166,7 @@ body.dez-dark .mt-root {
 .mt-chart .mt-end-text { fill: var(--dez-text); font-size: 11px; font-weight: 600; }
 .mt-chart .mt-grid { stroke: var(--mt-grid); stroke-width: 1; shape-rendering: crispEdges; }
 .mt-chart .mt-baseline { stroke: var(--mt-axis); stroke-width: 1; shape-rendering: crispEdges; }
+.mt-chart .mt-area { opacity: 0.13; }
 .mt-chart .mt-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .mt-chart .mt-crosshair { stroke: var(--dez-text-sub); stroke-width: 1; shape-rendering: crispEdges; }
 .mt-chart .mt-dot { stroke: var(--dez-surface); stroke-width: 2; }
@@ -222,14 +208,14 @@ body.dez-dark .mt-root {
     display: flex;
     align-items: center;
     justify-content: center;
-    min-height: 220px;
+    min-height: var(--mt-chart, 210px);
     color: var(--dez-text-sub);
     text-align: center;
     padding: 0 20px;
 }
 
 /* Table view of a chart */
-.mt-chart-table-wrap { max-height: 236px; overflow-y: auto; }
+.mt-chart-table-wrap { max-height: calc(var(--mt-chart, 210px) + 26px); overflow-y: auto; }
 .mt-chart-table { width: 100%; border-collapse: collapse; font-size: 0.85em; }
 .mt-chart-table th, .mt-chart-table td {
     padding: 5px 8px;
@@ -284,15 +270,49 @@ body.dez-dark .mt-root {
 .mt-proc-table tr.mt-kernel td { color: var(--dez-text-sub); }
 .mt-empty { text-align: center !important; color: var(--dez-text-sub); padding: 24px !important; }
 
-/* ----------------------------------------------------------- power */
-.mt-power-card p { margin: 0 0 14px; color: var(--dez-text-sub); line-height: 1.5; max-width: 720px; }
-.mt-power-actions { display: flex; gap: 10px; flex-wrap: wrap; }
-img.dez-icon.mt-icon-light { filter: invert(1) brightness(2); width: 16px; height: 16px; }
-body.dez-dark img.dez-icon.mt-icon-light { filter: invert(1) brightness(2); }
-
+/* --------------------------------------------------------- dialogs */
 .mt-field-label { display: block; font-weight: 600; margin: 4px 0 6px; }
 .mt-password { width: 100%; }
 .mt-error { color: var(--dez-red); font-size: 0.88em; min-height: 1.3em; margin-top: 6px; }
+
+.hs-form { display: flex; flex-direction: column; align-items: flex-start; }
+.hs-form p, .hs-form small { color: var(--dez-text-sub); line-height: 1.45; margin: 0 0 10px; }
+.hs-form small { margin: 6px 0 0; font-size: 0.85em; }
+.hs-form .mt-field-label { margin-top: 10px; font-size: 0.92em; }
+.hs-form input:not([type="checkbox"]), .hs-form select { width: 100%; box-sizing: border-box; }
+.hs-form .ui.checkbox { margin-top: 12px; }
+.hs-form .ui.checkbox + small { display: block; }
+.hs-form .ui.checkbox.tick { margin-top: 4px; } /* one of a list */
+.ps-switches { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0 14px; width: 100%; }
+
+/* What a user or an agent may do on which port */
+.pm-table { width: 100%; border-collapse: collapse; }
+.pm-table th, .pm-table td { padding: 7px 8px; border-bottom: 1px solid var(--dez-border); text-align: center; }
+.pm-table th { font-weight: 500; color: var(--dez-text-sub); font-size: 0.9em; }
+.pm-table :is(th, td):first-child { text-align: left; padding-left: 0; }
+.pm-table td:first-child small { display: block; color: var(--dez-text-sub); }
+
+/* The access token and how to use it */
+.hs-form .ag-secret { display: flex; gap: 8px; width: 100%; }
+.ag-secret input { flex: 1; min-width: 0; font-family: Consolas, Menlo, "DejaVu Sans Mono", monospace; }
+.ag-code { width: 100%; box-sizing: border-box; margin: 0 0 8px; padding: 10px 12px; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--dez-surface-2); border: 1px solid var(--dez-border); border-radius: var(--dez-radius-sm); font: 12px/1.5 Consolas, Menlo, "DejaVu Sans Mono", monospace; }
+:is(#shell, .modal) .ag-files a { color: var(--dez-accent); text-decoration: none; }
+.ag-files a:hover { text-decoration: underline; }
+.hs-form .ag-files { margin: 14px 0 0; }
+
+/* The dialog for a webhook */
+.wh-ports { display: flex; flex-wrap: wrap; gap: 0 18px; margin: 2px 0 0 24px; }
+
+/* ---------------------------------------------------------- activity */
+/* On its page, the overview and in a panel of the viewer (js/activity.js) */
+.ac h4 { margin: 14px 0 4px !important; font-size: 0.93em !important; color: var(--dez-text-sub); }
+.ac h4:first-child { margin-top: 0 !important; }
+.ac-entry { display: flex; gap: 10px; padding: 6px 0; border-top: 1px solid var(--dez-border); line-height: 1.4; }
+.ac-entry > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ac-entry time { flex-shrink: 0; min-width: 2.9em; color: var(--dez-text-sub); font-variant-numeric: tabular-nums; }
+.ac-entry small { display: block; color: var(--dez-text-sub); }
+.ac-problem { display: block; color: var(--dez-red); }
+.ac > button { margin-top: 8px; }
 
 #mtPowerOverlay {
     position: fixed;
@@ -318,7 +338,8 @@ body.dez-dark img.dez-icon.mt-icon-light { filter: invert(1) brightness(2); }
 body.dez-dark .mt-overlay-box .ui.loader { border-color: rgba(255,255,255,0.15); border-top-color: rgba(255,255,255,0.7); }
 
 @media (max-width: 640px) {
-    .mt-inner { padding: 22px 16px 40px; }
     .mt-charts { grid-template-columns: 1fr; }
     .mt-proc-tools input[type="text"] { width: 100%; }
 }
+
+.us-rights { width: 100%; }

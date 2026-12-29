@@ -1,0 +1,2228 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "DezKVM automation",
+  "version": "1.0.0",
+  "summary": "Use the computers behind a DezKVM from your own programs",
+  "description": "The reference with examples is API.md, next to this file."
+ },
+ "servers": [
+  {
+   "url": "/api/automation/v1"
+  }
+ ],
+ "security": [
+  {
+   "key": []
+  }
+ ],
+ "tags": [
+  {
+   "name": "The key"
+  },
+  {
+   "name": "Ports"
+  },
+  {
+   "name": "Screen"
+  },
+  {
+   "name": "Keyboard and mouse"
+  },
+  {
+   "name": "Power"
+  },
+  {
+   "name": "USB drive"
+  },
+  {
+   "name": "Disk images"
+  },
+  {
+   "name": "Uploads in parts"
+  },
+  {
+   "name": "Jobs"
+  },
+  {
+   "name": "Events"
+  }
+ ],
+ "paths": {
+  "/key": {
+   "get": {
+    "operationId": "getKey",
+    "tags": [
+     "The key"
+    ],
+    "summary": "Which key this is",
+    "responses": {
+     "200": {
+      "description": "The key",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Key"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports": {
+   "get": {
+    "operationId": "listPorts",
+    "tags": [
+     "Ports"
+    ],
+    "summary": "All ports that the key may see",
+    "description": "Needs the permission see.",
+    "responses": {
+     "200": {
+      "description": "The ports",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ports": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Port"
+           }
+          }
+         },
+         "required": [
+          "ports"
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "get": {
+    "operationId": "getPort",
+    "tags": [
+     "Ports"
+    ],
+    "summary": "One port",
+    "description": "Also works while a person has taken over. Needs the permission see.",
+    "responses": {
+     "200": {
+      "description": "The port",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Port"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/screen": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "get": {
+    "operationId": "getScreen",
+    "tags": [
+     "Screen"
+    ],
+    "summary": "Take a screenshot",
+    "description": "Full size, or only a part of it. Needs the permission see.",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/x"
+     },
+     {
+      "$ref": "#/components/parameters/y"
+     },
+     {
+      "$ref": "#/components/parameters/width"
+     },
+     {
+      "$ref": "#/components/parameters/height"
+     },
+     {
+      "name": "format",
+      "in": "query",
+      "description": "Kind of file",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "jpeg",
+        "png"
+       ],
+       "default": "jpeg"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The picture",
+      "content": {
+       "image/jpeg": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       },
+       "image/png": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/screen/wait": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "get": {
+    "operationId": "waitForScreen",
+    "tags": [
+     "Screen"
+    ],
+    "summary": "Wait until the screen changes or stands still",
+    "description": "Needs the permission see.",
+    "parameters": [
+     {
+      "name": "until",
+      "in": "query",
+      "description": "change: differs from the last whole screenshot of this key. still: nothing moved for 2 seconds",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "change",
+        "still"
+       ],
+       "default": "change"
+      }
+     },
+     {
+      "name": "seconds",
+      "in": "query",
+      "description": "How long to wait at most",
+      "schema": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 60,
+       "default": 30
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Whether it happened",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Waited"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/screen/find": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "post": {
+    "operationId": "findPicture",
+    "tags": [
+     "Screen"
+    ],
+    "summary": "Find a picture on the screen, or wait for it",
+    "description": "The body is a PNG or JPEG file of up to 8 MB, cut out of a screenshot of this API. Needs the permission see.",
+    "parameters": [
+     {
+      "name": "seconds",
+      "in": "query",
+      "description": "How long to wait at most, 0 looks once",
+      "schema": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 60,
+       "default": 0
+      }
+     },
+     {
+      "name": "gone",
+      "in": "query",
+      "description": "Wait until it is not there any more",
+      "schema": {
+       "type": "boolean",
+       "default": false
+      }
+     },
+     {
+      "name": "match",
+      "in": "query",
+      "description": "How similar it has to be",
+      "schema": {
+       "type": "number",
+       "minimum": 0.5,
+       "maximum": 1,
+       "default": 0.8
+      }
+     },
+     {
+      "$ref": "#/components/parameters/x"
+     },
+     {
+      "$ref": "#/components/parameters/y"
+     },
+     {
+      "$ref": "#/components/parameters/width"
+     },
+     {
+      "$ref": "#/components/parameters/height"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "image/png": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      },
+      "image/jpeg": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "Where it is",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Found"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/mouse": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "post": {
+    "operationId": "useMouse",
+    "tags": [
+     "Keyboard and mouse"
+    ],
+    "summary": "Move, click, drag or scroll",
+    "description": "Places are pixels of the whole screenshot. Needs the permission input.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Mouse"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/type": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "post": {
+    "operationId": "typeText",
+    "tags": [
+     "Keyboard and mouse"
+    ],
+    "summary": "Type a text",
+    "description": "Answers when everything is typed, about 50 characters per second. Needs the permission input.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "text": {
+          "type": "string",
+          "description": "A line break presses Enter",
+          "maxLength": 3000
+         }
+        },
+        "required": [
+         "text"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/keys": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "post": {
+    "operationId": "pressKeys",
+    "tags": [
+     "Keyboard and mouse"
+    ],
+    "summary": "Press a key or a combination",
+    "description": "Needs the permission input.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "keys": {
+          "type": "string",
+          "description": "Such as Enter, F2, Win+R or Ctrl+Alt+Delete"
+         },
+         "times": {
+          "type": "integer",
+          "description": "How often",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 1
+         },
+         "repeat_seconds": {
+          "type": "number",
+          "description": "Press it again and again for this long",
+          "minimum": 0,
+          "maximum": 30,
+          "default": 0
+         }
+        },
+        "required": [
+         "keys"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/power": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "post": {
+    "operationId": "pressPower",
+    "tags": [
+     "Power"
+    ],
+    "summary": "Press the power or reset button",
+    "description": "press: a short press. hold: 6 seconds, switches off at once. reset: restarts at once. Needs the permission power.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "action": {
+          "type": "string",
+          "enum": [
+           "press",
+           "hold",
+           "reset"
+          ]
+         }
+        },
+        "required": [
+         "action"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/drive": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "post": {
+    "operationId": "switchDrive",
+    "tags": [
+     "USB drive"
+    ],
+    "summary": "Connect the USB drive to the KVM or to the computer",
+    "description": "Needs the permission files.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "to": {
+          "type": "string",
+          "enum": [
+           "kvm",
+           "computer"
+          ]
+         }
+        },
+        "required": [
+         "to"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/files": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "get": {
+    "operationId": "listFiles",
+    "tags": [
+     "USB drive"
+    ],
+    "summary": "List a folder",
+    "description": "Needs the permission files.",
+    "parameters": [
+     {
+      "name": "path",
+      "in": "query",
+      "description": "The folder",
+      "schema": {
+       "type": "string",
+       "default": "/"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The folder",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Folder"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deleteFile",
+    "tags": [
+     "USB drive"
+    ],
+    "summary": "Delete a file, or a folder with everything in it",
+    "description": "Needs the permission files.",
+    "parameters": [
+     {
+      "name": "path",
+      "in": "query",
+      "description": "Path on the USB drive, such as /logs/setup.txt",
+      "schema": {
+       "type": "string"
+      },
+      "required": true
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/files/content": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "get": {
+    "operationId": "readFile",
+    "tags": [
+     "USB drive"
+    ],
+    "summary": "Download a file",
+    "description": "Range works. Needs the permission files.",
+    "parameters": [
+     {
+      "name": "path",
+      "in": "query",
+      "description": "Path on the USB drive, such as /logs/setup.txt",
+      "schema": {
+       "type": "string"
+      },
+      "required": true
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The file",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "206": {
+      "description": "The part that Range asked for",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   },
+   "put": {
+    "operationId": "writeFile",
+    "tags": [
+     "USB drive"
+    ],
+    "summary": "Upload a file in one request",
+    "description": "Folders are made as needed. Needs a Content-Length. Needs the permission files.",
+    "parameters": [
+     {
+      "name": "path",
+      "in": "query",
+      "description": "Path on the USB drive, such as /logs/setup.txt",
+      "schema": {
+       "type": "string"
+      },
+      "required": true
+     },
+     {
+      "name": "replace",
+      "in": "query",
+      "description": "Write over an existing one",
+      "schema": {
+       "type": "boolean",
+       "default": false
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "The file is there and was checked",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Upload"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/files/folder": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "post": {
+    "operationId": "makeFolder",
+    "tags": [
+     "USB drive"
+    ],
+    "summary": "Make a folder",
+    "description": "Needs the permission files.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "path"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/files/move": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "post": {
+    "operationId": "moveFile",
+    "tags": [
+     "USB drive"
+    ],
+    "summary": "Move or rename a file or folder",
+    "description": "Never replaces one. Needs the permission files.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "from": {
+          "type": "string"
+         },
+         "to": {
+          "type": "string",
+          "description": "The new path"
+         }
+        },
+        "required": [
+         "from",
+         "to"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/ports/{port}/image": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/port"
+    }
+   ],
+   "post": {
+    "operationId": "writeImage",
+    "tags": [
+     "Disk images"
+    ],
+    "summary": "Erase the USB drive and write a disk image to it",
+    "description": "Needs the permission power.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "image": {
+          "type": "string",
+          "description": "Name in the library"
+         }
+        },
+        "required": [
+         "image"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "responses": {
+     "202": {
+      "description": "The job, which goes on by itself",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/images": {
+   "get": {
+    "operationId": "listImages",
+    "tags": [
+     "Disk images"
+    ],
+    "summary": "List the image library",
+    "description": "Needs the permission see.",
+    "responses": {
+     "200": {
+      "description": "The images",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "images": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "name": {
+              "type": "string"
+             },
+             "size_bytes": {
+              "type": "integer"
+             }
+            },
+            "required": [
+             "name",
+             "size_bytes"
+            ]
+           }
+          }
+         },
+         "required": [
+          "images"
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/images/{name}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/imageName"
+    }
+   ],
+   "put": {
+    "operationId": "addImage",
+    "tags": [
+     "Disk images"
+    ],
+    "summary": "Add an image in one request",
+    "description": "Needs a Content-Length. Needs the permission power.",
+    "parameters": [
+     {
+      "name": "replace",
+      "in": "query",
+      "description": "Write over an existing one",
+      "schema": {
+       "type": "boolean",
+       "default": false
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "The image is there and was checked",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Upload"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deleteImage",
+    "tags": [
+     "Disk images"
+    ],
+    "summary": "Delete an image",
+    "description": "Needs the permission power.",
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/uploads": {
+   "post": {
+    "operationId": "startUpload",
+    "tags": [
+     "Uploads in parts"
+    ],
+    "summary": "Start an upload",
+    "description": "Either port and path, or image. Needs the permission files, or power for an image.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/NewUpload"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "The upload",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Upload"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/uploads/{id}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/id"
+    }
+   ],
+   "get": {
+    "operationId": "getUpload",
+    "tags": [
+     "Uploads in parts"
+    ],
+    "summary": "How far an upload is",
+    "description": "Needs the permission files, or power for an image.",
+    "responses": {
+     "200": {
+      "description": "The upload",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Upload"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   },
+   "put": {
+    "operationId": "sendPart",
+    "tags": [
+     "Uploads in parts"
+    ],
+    "summary": "Send a part",
+    "description": "Whole pieces of 1 MiB are kept, so go on at received_bytes of the answer. Needs the permission files, or power for an image.",
+    "parameters": [
+     {
+      "name": "from",
+      "in": "query",
+      "description": "At which byte of the file this part starts: received_bytes, or an earlier multiple of 1 MiB",
+      "schema": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "required": true
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "The upload",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Upload"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "deleteUpload",
+    "tags": [
+     "Uploads in parts"
+    ],
+    "summary": "End an upload and delete what has arrived",
+    "description": "Needs the permission files, or power for an image.",
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/uploads/{id}/finish": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/id"
+    }
+   ],
+   "post": {
+    "operationId": "finishUpload",
+    "tags": [
+     "Uploads in parts"
+    ],
+    "summary": "Check the file and put it into its place",
+    "description": "Needs the permission files, or power for an image.",
+    "responses": {
+     "200": {
+      "description": "The file is there",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Upload"
+        }
+       }
+      }
+     },
+     "202": {
+      "description": "The check goes on, send this again",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Upload"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/copies": {
+   "post": {
+    "operationId": "copyFiles",
+    "tags": [
+     "USB drive"
+    ],
+    "summary": "Copy files between the USB drives of two ports",
+    "description": "Needs the permission files.",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Copy"
+       }
+      }
+     }
+    },
+    "responses": {
+     "202": {
+      "description": "The job, which goes on by itself",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/jobs": {
+   "get": {
+    "operationId": "listJobs",
+    "tags": [
+     "Jobs"
+    ],
+    "summary": "List copies and image writes, the newest first",
+    "description": "Needs the permission see.",
+    "responses": {
+     "200": {
+      "description": "The jobs",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "jobs": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Job"
+           }
+          }
+         },
+         "required": [
+          "jobs"
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/jobs/{id}": {
+   "parameters": [
+    {
+     "$ref": "#/components/parameters/id"
+    }
+   ],
+   "get": {
+    "operationId": "getJob",
+    "tags": [
+     "Jobs"
+    ],
+    "summary": "One job",
+    "description": "Needs the permission see.",
+    "parameters": [
+     {
+      "name": "seconds",
+      "in": "query",
+      "description": "Wait for the end, but not longer than this",
+      "schema": {
+       "type": "number",
+       "minimum": 0,
+       "maximum": 60,
+       "default": 0
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "The job",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Job"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   },
+   "delete": {
+    "operationId": "cancelJob",
+    "tags": [
+     "Jobs"
+    ],
+    "summary": "Cancel a job",
+    "description": "Needs the permission files for a copy, power for an image.",
+    "responses": {
+     "200": {
+      "description": "What was done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Done"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  },
+  "/events": {
+   "get": {
+    "operationId": "streamEvents",
+    "tags": [
+     "Events"
+    ],
+    "summary": "Tell at once what happens",
+    "description": "Server-Sent Events. The data of the first one is Hello, that of the others Event. Needs the permission see.",
+    "parameters": [
+     {
+      "name": "types",
+      "in": "query",
+      "description": "Only these types, separated by commas",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "port",
+      "in": "query",
+      "description": "Only this port, by name or ID",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Events until the connection ends",
+      "content": {
+       "text/event-stream": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Problem"
+     }
+    }
+   }
+  }
+ },
+ "webhooks": {
+  "event": {
+   "post": {
+    "operationId": "event",
+    "summary": "What DezKVM sends to the webhooks in its settings",
+    "security": [],
+    "parameters": [
+     {
+      "name": "X-DezKVM-Event",
+      "in": "header",
+      "description": "The type of the event",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "X-DezKVM-Signature",
+      "in": "header",
+      "description": "sha256= and the HMAC-SHA256 of the body with the secret of the webhook",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/WebhookEvent"
+       }
+      }
+     }
+    },
+    "responses": {
+     "2XX": {
+      "description": "Anything else is tried again or given up"
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "key": {
+    "type": "http",
+    "scheme": "bearer",
+    "description": "A key from the page “API keys” of DezKVM"
+   }
+  },
+  "parameters": {
+   "port": {
+    "name": "port",
+    "in": "path",
+    "required": true,
+    "description": "Name or ID of the port",
+    "schema": {
+     "type": "string"
+    }
+   },
+   "imageName": {
+    "name": "name",
+    "in": "path",
+    "required": true,
+    "description": "File name that ends with .iso or .img",
+    "schema": {
+     "type": "string"
+    }
+   },
+   "id": {
+    "name": "id",
+    "in": "path",
+    "required": true,
+    "schema": {
+     "type": "string"
+    }
+   },
+   "x": {
+    "name": "x",
+    "in": "query",
+    "description": "Left edge of a part of the screen, in pixels",
+    "schema": {
+     "type": "integer",
+     "minimum": 0
+    }
+   },
+   "y": {
+    "name": "y",
+    "in": "query",
+    "description": "Top edge of the part",
+    "schema": {
+     "type": "integer",
+     "minimum": 0
+    }
+   },
+   "width": {
+    "name": "width",
+    "in": "query",
+    "description": "Width of the part",
+    "schema": {
+     "type": "integer",
+     "minimum": 0
+    }
+   },
+   "height": {
+    "name": "height",
+    "in": "query",
+    "description": "Height of the part",
+    "schema": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "responses": {
+   "Problem": {
+    "description": "It did not work",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Error"
+      }
+     }
+    }
+   }
+  },
+  "schemas": {
+   "Error": {
+    "type": "object",
+    "properties": {
+     "error": {
+      "type": "string",
+      "description": "For people"
+     },
+     "code": {
+      "type": "string",
+      "description": "For programs",
+      "enum": [
+       "bad_request",
+       "unauthorized",
+       "forbidden",
+       "not_found",
+       "exists",
+       "paused",
+       "busy",
+       "drive_not_here",
+       "wrong_part",
+       "not_connected",
+       "failed",
+       "unavailable"
+      ]
+     },
+     "received_bytes": {
+      "type": "integer",
+      "description": "With wrong_part: where to go on"
+     }
+    },
+    "required": [
+     "error",
+     "code"
+    ]
+   },
+   "Done": {
+    "type": "object",
+    "properties": {
+     "done": {
+      "type": "string",
+      "description": "A sentence, as in the activity log"
+     }
+    },
+    "required": [
+     "done"
+    ]
+   },
+   "Key": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "user": {
+      "type": "string",
+      "description": "Who made it"
+     },
+     "host": {
+      "type": "string",
+      "description": "Name of the KVM"
+     }
+    },
+    "required": [
+     "name",
+     "user",
+     "host"
+    ]
+   },
+   "Port": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "state": {
+      "type": "string",
+      "description": "Of the port unit, not of the computer",
+      "enum": [
+       "ready",
+       "starting",
+       "limited",
+       "failed",
+       "disconnected"
+      ]
+     },
+     "problems": {
+      "type": "object",
+      "description": "Part of the port unit -> what is wrong",
+      "additionalProperties": {
+       "type": "string"
+      }
+     },
+     "picture": {
+      "type": "string",
+      "enum": [
+       "ok",
+       "none",
+       "unknown"
+      ]
+     },
+     "power_light": {
+      "type": "string",
+      "description": "Also off when its cable is missing and nobody said so in the settings, unknown when power is in not_connected",
+      "enum": [
+       "on",
+       "off",
+       "unknown"
+      ]
+     },
+     "usb_drive": {
+      "type": "string",
+      "description": "Who has it",
+      "enum": [
+       "kvm",
+       "computer",
+       "none",
+       "unknown"
+      ]
+     },
+     "usb_drive_busy": {
+      "type": "string",
+      "description": "What the KVM does with it"
+     },
+     "keyboard_layout": {
+      "type": "string"
+     },
+     "computer": {
+      "type": "string",
+      "description": "Windows, macOS or Linux, if somebody has set it"
+     },
+     "not_connected": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "enum": [
+        "video",
+        "keyboard",
+        "sound",
+        "drive",
+        "power"
+       ]
+      },
+      "description": "Parts that somebody switched off in the settings of the port, because the computer has no cable for them. Left out if there are none"
+     },
+     "in_use_by": {
+      "type": "string",
+      "description": "Who has keyboard and mouse"
+     },
+     "paused_by": {
+      "type": "string",
+      "description": "Who took over, scripts have to wait"
+     },
+     "may": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "enum": [
+        "see",
+        "input",
+        "files",
+        "power"
+       ]
+      },
+      "description": "What this key may do here. Not in events"
+     }
+    },
+    "required": [
+     "id",
+     "name",
+     "state",
+     "picture",
+     "power_light",
+     "usb_drive",
+     "keyboard_layout"
+    ]
+   },
+   "Waited": {
+    "type": "object",
+    "properties": {
+     "change": {
+      "type": "boolean",
+      "description": "With until=change: whether the screen changed"
+     },
+     "still": {
+      "type": "boolean",
+      "description": "With until=still: whether it stands still"
+     },
+     "seconds": {
+      "type": "number",
+      "description": "How long it took"
+     }
+    },
+    "required": [
+     "seconds"
+    ]
+   },
+   "Place": {
+    "type": "object",
+    "properties": {
+     "x": {
+      "type": "integer"
+     },
+     "y": {
+      "type": "integer"
+     },
+     "width": {
+      "type": "integer"
+     },
+     "height": {
+      "type": "integer"
+     },
+     "match": {
+      "type": "number",
+      "description": "1 is the same picture"
+     }
+    },
+    "required": [
+     "x",
+     "y",
+     "width",
+     "height",
+     "match"
+    ]
+   },
+   "Found": {
+    "type": "object",
+    "properties": {
+     "found": {
+      "type": "boolean"
+     },
+     "seconds": {
+      "type": "number",
+      "description": "How long it took"
+     },
+     "place": {
+      "$ref": "#/components/schemas/Place"
+     },
+     "center": {
+      "type": "object",
+      "properties": {
+       "x": {
+        "type": "integer"
+       },
+       "y": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "x",
+       "y"
+      ],
+      "description": "Where to click"
+     },
+     "best": {
+      "$ref": "#/components/schemas/Place",
+      "description": "The most similar place, if it was not found"
+     }
+    },
+    "required": [
+     "found",
+     "seconds"
+    ]
+   },
+   "Mouse": {
+    "type": "object",
+    "properties": {
+     "action": {
+      "type": "string",
+      "enum": [
+       "move",
+       "click",
+       "double_click",
+       "drag",
+       "scroll"
+      ]
+     },
+     "x": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "y": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "to_x": {
+      "type": "integer",
+      "description": "For drag",
+      "minimum": 0
+     },
+     "to_y": {
+      "type": "integer",
+      "description": "For drag",
+      "minimum": 0
+     },
+     "button": {
+      "type": "string",
+      "enum": [
+       "left",
+       "right",
+       "middle"
+      ],
+      "default": "left"
+     },
+     "direction": {
+      "type": "string",
+      "description": "For scroll",
+      "enum": [
+       "up",
+       "down"
+      ],
+      "default": "down"
+     },
+     "amount": {
+      "type": "integer",
+      "description": "For scroll: steps of the wheel",
+      "minimum": 1,
+      "maximum": 50,
+      "default": 3
+     }
+    },
+    "required": [
+     "action",
+     "x",
+     "y"
+    ],
+    "additionalProperties": false
+   },
+   "Folder": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string"
+     },
+     "entries": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "folder": {
+         "type": "boolean"
+        },
+        "size_bytes": {
+         "type": "integer"
+        },
+        "modified": {
+         "type": "string",
+         "format": "date-time"
+        }
+       },
+       "required": [
+        "name",
+        "size_bytes",
+        "modified"
+       ]
+      }
+     },
+     "more": {
+      "type": "boolean",
+      "description": "There are more than 10000 entries"
+     }
+    },
+    "required": [
+     "path",
+     "entries",
+     "more"
+    ]
+   },
+   "NewUpload": {
+    "type": "object",
+    "properties": {
+     "port": {
+      "type": "string",
+      "description": "Name or ID"
+     },
+     "path": {
+      "type": "string",
+      "description": "Where to put the file on the USB drive"
+     },
+     "image": {
+      "type": "string",
+      "description": "Name of a new disk image, instead of port and path"
+     },
+     "size_bytes": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "replace": {
+      "type": "boolean",
+      "default": false
+     }
+    },
+    "required": [
+     "size_bytes"
+    ],
+    "additionalProperties": false
+   },
+   "Upload": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "Not there for a file that came in one request"
+     },
+     "name": {
+      "type": "string"
+     },
+     "size_bytes": {
+      "type": "integer"
+     },
+     "received_bytes": {
+      "type": "integer",
+      "description": "The next part starts here"
+     },
+     "until": {
+      "type": "string",
+      "description": "When it is deleted if nothing more comes",
+      "format": "date-time"
+     },
+     "done": {
+      "type": "boolean",
+      "description": "The file is in its place"
+     },
+     "sha256": {
+      "type": "string",
+      "description": "Of the file on the drive"
+     }
+    },
+    "required": [
+     "name",
+     "size_bytes",
+     "received_bytes",
+     "done"
+    ]
+   },
+   "Copy": {
+    "type": "object",
+    "properties": {
+     "from": {
+      "type": "string",
+      "description": "Port, name or ID"
+     },
+     "to": {
+      "type": "string",
+      "description": "Port, name or ID"
+     },
+     "paths": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Files and folders"
+     },
+     "folder": {
+      "type": "string",
+      "description": "Where to put them",
+      "default": "/"
+     },
+     "existing": {
+      "type": "string",
+      "description": "What to do with files that exist there",
+      "enum": [
+       "skip",
+       "replace",
+       "keep"
+      ],
+      "default": "skip"
+     },
+     "hand_over": {
+      "type": "boolean",
+      "description": "Connect the other drive to its computer when the copy is complete",
+      "default": false
+     }
+    },
+    "required": [
+     "from",
+     "to",
+     "paths"
+    ],
+    "additionalProperties": false
+   },
+   "Job": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "copy",
+       "move",
+       "image"
+      ]
+     },
+     "title": {
+      "type": "string"
+     },
+     "ports": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Names"
+     },
+     "port_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "state": {
+      "type": "string",
+      "enum": [
+       "waiting",
+       "running",
+       "done",
+       "failed",
+       "cancelled"
+      ]
+     },
+     "step": {
+      "type": "string",
+      "description": "What it is doing now"
+     },
+     "percent": {
+      "type": "number",
+      "description": "-1 if it is not known"
+     },
+     "seconds_left": {
+      "type": "integer",
+      "description": "-1 if it is not known"
+     },
+     "message": {
+      "type": "string",
+      "description": "Why it failed, or a note"
+     },
+     "skipped_files": {
+      "type": "integer"
+     },
+     "problems": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "reason": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    },
+    "required": [
+     "id",
+     "kind",
+     "title",
+     "ports",
+     "state",
+     "percent",
+     "seconds_left"
+    ]
+   },
+   "Hello": {
+    "type": "object",
+    "properties": {
+     "type": {
+      "type": "string",
+      "const": "hello"
+     },
+     "ports": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Port"
+      }
+     },
+     "jobs": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Job"
+      }
+     }
+    },
+    "required": [
+     "type",
+     "ports",
+     "jobs"
+    ]
+   },
+   "Event": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "integer"
+     },
+     "time": {
+      "type": "string",
+      "format": "date-time"
+     },
+     "type": {
+      "type": "string",
+      "enum": [
+       "port",
+       "port_removed",
+       "power_on",
+       "power_off",
+       "job_started",
+       "job_ended"
+      ]
+     },
+     "port": {
+      "$ref": "#/components/schemas/Port"
+     },
+     "job": {
+      "$ref": "#/components/schemas/Job"
+     }
+    },
+    "required": [
+     "id",
+     "time",
+     "type"
+    ]
+   },
+   "WebhookEvent": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "integer"
+     },
+     "time": {
+      "type": "string",
+      "format": "date-time"
+     },
+     "type": {
+      "type": "string",
+      "enum": [
+       "port",
+       "port_removed",
+       "power_on",
+       "power_off",
+       "job_started",
+       "job_ended",
+       "test"
+      ]
+     },
+     "port": {
+      "$ref": "#/components/schemas/Port"
+     },
+     "job": {
+      "$ref": "#/components/schemas/Job"
+     },
+     "host": {
+      "type": "string",
+      "description": "Name of the KVM"
+     }
+    },
+    "required": [
+     "id",
+     "time",
+     "type",
+     "host"
+    ]
+   }
+  }
+ }
+}

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"image"
@@ -24,6 +23,7 @@ import (
 
 	"github.com/vladimirvivien/go4vl/device"
 	"github.com/vladimirvivien/go4vl/v4l2"
+	"imuslab.com/dezkvm/dezkvmd/mod/frames"
 )
 
 /*
@@ -42,6 +42,10 @@ import (
 	1360 x 768 10fps = 10Mbps
 */
 
+// watcherTime is how long a browser may take to receive one picture or a piece
+// of sound. After that it is gone, though nobody closed the connection.
+var watcherTime = 15 * time.Second
+
 // Struct to store the size and fps info
 type FormatInfo struct {
 	Format string
@@ -54,22 +58,32 @@ type SizeInfo struct {
 	FPS    []int
 }
 
-//go:embed stream_takeover.jpg
-var endOfStreamJPG []byte
-
-// StartVideoCapture starts the video capture. Once started, the capture is
-// supervised: if the capture device is lost (for example a USB glitch drops
-// the capture card) it is restarted automatically with the same settings
-// until StopVideoCapture or Close is called.
+// StartVideoCapture starts the video capture. If the capture card is lost
+// later, the handler set with OnLost is called and the capture can be started
+// again. Streams that are open at that moment go on with the new pictures.
 func (i *Instance) StartVideoCapture(openWithResolution *CaptureResolution) error {
 	i.capMu.Lock()
 	defer i.capMu.Unlock()
+	return i.startVideoCaptureLocked(openWithResolution)
+}
 
-	if err := i.startVideoCaptureLocked(openWithResolution); err != nil {
-		return err
-	}
-	i.wantCapture = true
-	return nil
+// OnLost sets the function that is called when the running capture ends by
+// itself, for example because the capture card was unplugged.
+func (i *Instance) OnLost(fn func(error)) {
+	i.capMu.Lock()
+	defer i.capMu.Unlock()
+	i.onLost = fn
+}
+
+// SetDevices sets the device nodes for the next start, for a capture card that
+// came back under other names. audio may be empty.
+func (i *Instance) SetDevices(video, audio string) {
+	i.capMu.Lock()
+	defer i.capMu.Unlock()
+	i.Config.VideoDeviceName = video
+	i.audioMu.Lock()
+	i.Config.AudioDeviceName = audio
+	i.audioMu.Unlock()
 }
 
 // startVideoCaptureLocked opens the device and starts the capture. The caller must hold capMu.
@@ -102,12 +116,12 @@ func (i *Instance) startVideoCaptureLocked(openWithResolution *CaptureResolution
 	}
 
 	//Check if the selected FPS is valid in the provided Resolutions
-	resolutionIsSupported, err := deviceSupportResolution(i.Config.VideoDeviceName, openWithResolution)
+	formats, err := GetV4L2FormatInfo(devName)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to get video device format info: %w", err)
 	}
-	if !resolutionIsSupported {
-		return errors.New("this device do not support the required resolution settings")
+	if !offers(formats, *openWithResolution) {
+		return fmt.Errorf("the capture card does not offer %v", *openWithResolution)
 	}
 
 	// Retry opening the device up to 5 times with increasing delay
@@ -167,11 +181,12 @@ func (i *Instance) startVideoCaptureLocked(openWithResolution *CaptureResolution
 	i.height = int(currFmt.Height)
 	i.fps = frameRate
 
-	i.streamInfo = fmt.Sprintf("%s - %s [%dx%d] %d fps",
+	info := fmt.Sprintf("%s - %s [%dx%d] %d fps",
 		caps.Card,
 		v4l2.PixelFormats[currFmt.PixelFormat],
 		currFmt.Width, currFmt.Height, frameRate,
 	)
+	i.streamInfo.Store(&info)
 
 	// start capture
 	ctx, cancel := context.WithCancel(context.TODO())
@@ -183,116 +198,69 @@ func (i *Instance) startVideoCaptureLocked(openWithResolution *CaptureResolution
 	}
 	i.cameraStartContext = cancel
 
-	// Consumers read from one channel that outlives any single camera, so a
-	// stream that is already open resumes by itself after a restart.
-	if i.frameCh == nil {
-		i.frameCh = make(chan []byte, buffSize)
-	}
-	i.frames_buff = i.frameCh
-	for drained := false; !drained; { // drop frames left over from a previous camera
-		select {
-		case <-i.frameCh:
-		default:
-			drained = true
-		}
-	}
+	i.pictures.Show(nil) // it belongs to the previous camera
 	go i.pumpFrames(camera, ctx)
 
 	log.Printf("device capture started (buffer size set %d)", camera.BufferCount())
-	i.lastRes = *openWithResolution
 	i.Capturing = true
 	return nil
 }
 
-// pumpFrames forwards the camera's frames to the stable frame channel until the
-// camera's capture loop ends. If that was not requested (the device failed), it
-// starts the recovery.
+// pumpFrames shows the camera's frames until the camera's capture loop ends. If
+// that was not requested (the device failed), it closes the camera and reports
+// the loss.
 func (i *Instance) pumpFrames(camera *device.Device, ctx context.Context) {
+	bad := newBadFrameCounter()
 	for frame := range camera.GetOutput() {
-		select {
-		case i.frameCh <- frame:
-		default:
-			// Nobody is keeping up (or nobody is watching). Drop the oldest
-			// frame instead of stalling the camera, a stale frame is worthless.
-			select {
-			case <-i.frameCh:
-			default:
-			}
-			select {
-			case i.frameCh <- frame:
-			default:
-			}
+		if isJPEG(frame) {
+			i.pictures.Show(frame)
+		} else {
+			bad.add() // empty or cut off
 		}
 	}
 
 	if ctx.Err() != nil {
 		return // stopped on purpose
 	}
-	log.Printf("video capture device lost: %v", camera.StreamError())
-	i.recoverCapture(camera)
-}
+	lost := camera.StreamError()
+	log.Printf("video capture device lost: %v", lost)
 
-// recoverCapture tears down a failed camera and keeps trying to restart the
-// capture with the last used settings until it works or capture is stopped.
-func (i *Instance) recoverCapture(failed *device.Device) {
 	i.capMu.Lock()
-	if i.camera != failed || !i.wantCapture {
+	if i.camera != camera {
 		i.capMu.Unlock() // already stopped or replaced by someone else
 		return
 	}
-	i.Capturing = false
-	i.cameraStartContext()
-	if err := failed.Close(); err != nil {
-		log.Printf("closing the lost capture device: %v", err)
-	}
-	i.camera = nil
-	res := i.lastRes
+	i.stopVideoCaptureLocked()
+	report := i.onLost
 	i.capMu.Unlock()
-
-	backoff := time.Second
-	for attempt := 1; ; attempt++ {
-		time.Sleep(backoff)
-		if backoff < 5*time.Second {
-			backoff += time.Second
-		}
-
-		i.capMu.Lock()
-		if !i.wantCapture || i.camera != nil {
-			i.capMu.Unlock() // capture was stopped, or restarted by someone else
-			return
-		}
-		if _, err := os.Stat(i.Config.VideoDeviceName); err != nil {
-			i.capMu.Unlock()
-			if attempt == 1 || attempt%10 == 0 {
-				log.Printf("waiting for %s to come back (attempt %d)", i.Config.VideoDeviceName, attempt)
-			}
-			continue
-		}
-		retry := res
-		err := i.startVideoCaptureLocked(&retry)
-		i.capMu.Unlock()
-		if err == nil {
-			log.Printf("video capture recovered (attempt %d)", attempt)
-			return
-		}
-		log.Printf("video capture restart attempt %d failed: %v", attempt, err)
+	if report != nil {
+		report(lost)
 	}
 }
 
-// start http service
-func (i *Instance) ServeVideoStream(w http.ResponseWriter, req *http.Request) {
-	consumer, tookOver := i.beginVideoConsumer()
-	defer i.endVideoConsumer(consumer)
+// Pictures shows the newest picture to everybody who wants it.
+func (i *Instance) Pictures() *frames.Board { return &i.pictures }
 
-	if tookOver {
-		log.Println("Another client is already connected, kicking out the previous client...")
-		log.Println("Previous client kicked out, taking over the stream...")
-	}
-
-	err := i.streamMJPEG(w, req, consumer)
-	if err != nil {
+// ServeVideoStream sends the pictures as MJPEG. Any number of pages can watch.
+// client is the ID of the page, for Sent.
+func (i *Instance) ServeVideoStream(w http.ResponseWriter, req *http.Request, client string) {
+	i.watchers.Add(1)
+	defer i.watchers.Add(-1)
+	sent := &streamCount{}
+	i.sent.Store(client, sent)
+	defer i.sent.CompareAndDelete(client, sent)
+	if err := i.streamMJPEG(w, req, sent); err != nil {
 		log.Printf("video stream error: %v", err)
 	}
+}
+
+// Sent returns how much the open MJPEG stream of a page has sent so far.
+func (i *Instance) Sent(client string) (bytes, frames uint64) {
+	if v, ok := i.sent.Load(client); ok {
+		sent := v.(*streamCount)
+		return sent.bytes.Load(), sent.frames.Load()
+	}
+	return 0, 0
 }
 
 // badFrameCounter counts empty or corrupted frames and logs a summary at
@@ -315,27 +283,6 @@ func (b *badFrameCounter) add() {
 	}
 }
 
-// latestFrame drains the frames already waiting in ch and returns the newest
-// valid one, or frame if none of the waiting frames is valid. Frames that are
-// already queued are stale, sending them only adds latency.
-func latestFrame(frame []byte, ch <-chan []byte, badFrames *badFrameCounter) []byte {
-	for {
-		select {
-		case f, ok := <-ch:
-			if !ok {
-				return frame
-			}
-			if isJPEG(f) {
-				frame = f
-			} else if badFrames != nil {
-				badFrames.add()
-			}
-		default:
-			return frame
-		}
-	}
-}
-
 func isJPEG(frame []byte) bool {
 	if len(frame) < 4 {
 		return false
@@ -350,54 +297,25 @@ func isJPEG(frame []byte) bool {
 	return start >= 0 && end > start
 }
 
-func (i *Instance) streamMJPEG(w http.ResponseWriter, req *http.Request, consumer *videoConsumer) error {
+func (i *Instance) streamMJPEG(w http.ResponseWriter, req *http.Request, sent *streamCount) error {
 	// Set up the multipart response
 	mimeWriter := multipart.NewWriter(w)
 	w.Header().Set("Content-Type", fmt.Sprintf("multipart/x-mixed-replace; boundary=%s", mimeWriter.Boundary()))
 	partHeader := make(textproto.MIMEHeader)
 	partHeader.Add("Content-Type", "image/jpeg")
 
-	//Chrome MJPEG decoder cannot decode the first frame from MS2109 capture card for unknown reason
-	//Thus we are discarding the first frame here
-	if i.frames_buff != nil {
-		select {
-		case <-i.frames_buff:
-			// Discard the first frame
-		default:
-			// No frame to discard
-		}
-	}
+	connection := http.NewResponseController(w)
 
-	// Streaming loop
-	var frame []byte
-	var partWriter io.Writer
-	var err error
-	badFrames := newBadFrameCounter()
+	// Chrome cannot decode the first picture of a MS2109, so start with the next
+	last := i.pictures.Last()
 	for {
-		// Wait for the next frame, but stay responsive to the client leaving or a takeover.
-		// While the capture device is being recovered no frames arrive for a few seconds.
-		select {
-		case <-req.Context().Done():
-			return nil
-		case <-consumer.takeover:
-			return writeTakeoverFrame(mimeWriter)
-		case frame = <-i.frames_buff:
-		}
-
-		// Skip to the newest frame to keep latency low when the network is congested
-		frame = latestFrame(frame, i.frames_buff, badFrames)
-
-		if !isJPEG(frame) {
-			// Empty (incomplete buffer from the capture card) or corrupted frame
-			badFrames.add()
-			continue
-		}
-
-		partWriter, err = mimeWriter.CreatePart(partHeader)
+		// While the capture card is away, no pictures arrive for a few seconds
+		picture, err := i.pictures.Next(req.Context(), last)
 		if err != nil {
-			log.Printf("failed to create multi-part writer: %s", err)
-			return err
+			return nil // the browser has left
 		}
+		last = picture
+		frame := picture.JPEG
 
 		// Software Frame Compression (experimental)
 		if i.Config.VideoConfig.UseJPEGCompression {
@@ -421,78 +339,52 @@ func (i *Instance) streamMJPEG(w http.ResponseWriter, req *http.Request, consume
 				continue
 			}
 			frame = buf.Bytes()
-
 		}
 
-		if _, err = partWriter.Write(frame); err != nil {
-			if errors.Is(err, syscall.EPIPE) {
-				//broken pipe, the client browser has exited
-				return nil
-			}
-			if errors.Is(err, http.ErrAbortHandler) {
-				//TODO: properly handle client exit
-				return nil
-			}
-			log.Printf("failed to write image: %s", err)
+		_ = connection.SetWriteDeadline(time.Now().Add(watcherTime))
+		partWriter, err := mimeWriter.CreatePart(partHeader)
+		if err == nil {
+			_, err = partWriter.Write(frame)
 		}
+		if err != nil {
+			if req.Context().Err() != nil || errors.Is(err, syscall.EPIPE) || errors.Is(err, http.ErrAbortHandler) || errors.Is(err, os.ErrDeadlineExceeded) {
+				return nil // the browser has left
+			}
+			return err
+		}
+		sent.bytes.Add(uint64(len(frame)))
+		sent.frames.Add(1)
 
 		// Flush the response so the frame is sent immediately to the client
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
+		if err := connection.Flush(); err != nil {
+			return nil // the browser has left, or is gone without a word
 		}
-
-		select {
-		case <-req.Context().Done():
-			// Client disconnected, exit the loop
-			return nil
-		case <-consumer.takeover:
-			// Another client is taking over, exit the loop
-			return writeTakeoverFrame(mimeWriter)
-		default:
-			// Continue streaming
-		}
-
+		_ = connection.SetWriteDeadline(time.Time{}) // the next picture may take long
 	}
-}
-
-func writeTakeoverFrame(mimeWriter *multipart.Writer) error {
-	endFrameHeader := make(textproto.MIMEHeader)
-	endFrameHeader.Add("Content-Type", "image/jpeg")
-	endFrameHeader.Add("Content-Length", fmt.Sprint(len(endOfStreamJPG)))
-	partWriter, err := mimeWriter.CreatePart(endFrameHeader)
-	if err == nil {
-		if _, writeErr := partWriter.Write(endOfStreamJPG); writeErr != nil {
-			return writeErr
-		}
-	}
-	log.Println("Video stream taken over by another client, exiting...")
-	return nil
 }
 
 // StopVideoCapture stops the video capture and closes the camera device.
-// It also cancels any automatic recovery in progress.
 func (i *Instance) StopVideoCapture() error {
 	i.capMu.Lock()
 	defer i.capMu.Unlock()
-	i.wantCapture = false
 	return i.stopVideoCaptureLocked()
 }
 
+// stopVideoCaptureLocked always leaves the capture stopped, even if closing
+// reports an error, as it does for a capture card that is gone.
 func (i *Instance) stopVideoCaptureLocked() error {
-	if i.camera != nil {
-		i.cameraStartContext()
-		err := i.camera.Close()
-		if err != nil {
-			return err
-		}
-		i.camera = nil
-		time.Sleep(300 * time.Millisecond)
-		log.Println("video capture stopped")
-	} else {
-		log.Println("video capture is not running")
-	}
 	i.Capturing = false
-
+	if i.camera == nil {
+		return nil
+	}
+	i.cameraStartContext()
+	err := i.camera.Close()
+	i.camera = nil
+	if err != nil {
+		return fmt.Errorf("closing the capture device: %w", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	log.Println("video capture stopped")
 	return nil
 }
 
@@ -545,32 +437,6 @@ func GetDefaultVideoDevice() (string, error) {
 	return "", fmt.Errorf("no video capture device found")
 }
 
-// deviceSupportResolution checks if the given video device supports the specified resolution and frame rate
-func deviceSupportResolution(devicePath string, resolution *CaptureResolution) (bool, error) {
-	formatInfo, err := GetV4L2FormatInfo(devicePath)
-	if err != nil {
-		return false, err
-	}
-
-	// Yes, this is an O(N^3) operation, but a video decices rarely have supported resolution
-	// more than 20 combinations. The compute time should be fine
-	for _, res := range formatInfo {
-		for _, size := range res.Sizes {
-			//Check if there is a matching resolution
-			if size.Height == resolution.Height && size.Width == resolution.Width {
-				//Matching resolution. Check if the required FPS is supported
-				for _, fps := range size.FPS {
-					if fps == resolution.FPS {
-						return true, nil
-					}
-				}
-			}
-		}
-	}
-
-	return false, nil
-}
-
 // PrintV4L2FormatInfo prints the supported formats, resolutions, and frame rates of the given video device
 func PrintV4L2FormatInfo(devicePath string) {
 	// Check if the device is a video capture device
@@ -612,11 +478,15 @@ func GetV4L2FormatInfo(devicePath string) ([]FormatInfo, error) {
 		return nil, err
 	}
 
-	// Parse the output
+	return parseFormats(&out)
+}
+
+// parseFormats reads the output of v4l2-ctl --list-formats-ext.
+func parseFormats(out io.Reader) ([]FormatInfo, error) {
 	var formats []FormatInfo
 	var currentFormat *FormatInfo
 	var currentSize *SizeInfo
-	scanner := bufio.NewScanner(&out)
+	scanner := bufio.NewScanner(out)
 
 	formatRegex := regexp.MustCompile(`\[(\d+)\]: '(\S+)'`)
 	sizeRegex := regexp.MustCompile(`Size: Discrete (\d+)x(\d+)`)
@@ -689,124 +559,22 @@ func getFormatType(fmtStr string) v4l2.FourCCType {
 	return v4l2.PixelFmtMPEG
 }
 
-// CaptureScreenshot captures a single frame from the video device and returns it as JPEG
-// This function can be called even if the device is not currently streaming
-// If the device is already capturing, it will use the current stream
-// If not, it will temporarily open the device, capture one frame, and close it
+const (
+	// maxScreenshotAge is how old the newest picture may be for a screenshot
+	maxScreenshotAge = time.Second
+	screenshotWait   = 5 * time.Second
+)
+
+// CaptureScreenshot returns the current picture as JPEG. The capture has to
+// be running, an open stream is not disturbed.
 func (i *Instance) CaptureScreenshot() ([]byte, error) {
-	// If device is already capturing, grab a frame from the current stream
-	if i.Capturing && i.frames_buff != nil {
-		// Flush the first 5 frames as they may be blank/invalid
-		for j := 0; j < 5; j++ {
-			select {
-			case <-i.frames_buff:
-				// Discard this frame
-			case <-time.After(1 * time.Second):
-				// Timeout flushing, continue
-			}
-		}
-		select {
-		case frame := <-i.frames_buff:
-			if len(frame) > 0 && isJPEG(frame) {
-				return frame, nil
-			}
-			return nil, fmt.Errorf("invalid frame received from stream")
-		case <-time.After(5 * time.Second):
-			return nil, fmt.Errorf("timeout waiting for frame from active stream")
-		}
-	}
-
-	// Device is not capturing, we need to temporarily open it
-	devName := i.Config.VideoDeviceName
-
-	// Check if the video device is a capture device
-	isCaptureDev, err := CheckVideoCaptureDevice(devName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check video device: %w", err)
-	}
-	if !isCaptureDev {
-		return nil, fmt.Errorf("device %s is not a video capture device", devName)
-	}
-
-	// Get supported resolutions and pick the first available one
-	formats, err := GetV4L2FormatInfo(devName)
-	if err != nil || len(formats) == 0 {
-		return nil, fmt.Errorf("failed to get device formats: %w", err)
-	}
-
-	// Find the first MJPEG format with a valid resolution
-	var width, height, fps int
-	found := false
-	for _, format := range formats {
-		if strings.ToLower(format.Format) == "mjpeg" && len(format.Sizes) > 0 {
-			// Pick the first available size
-			size := format.Sizes[0]
-			width = size.Width
-			height = size.Height
-			if len(size.FPS) > 0 {
-				fps = size.FPS[0]
-			} else {
-				fps = 15 // Default fallback
-			}
-			found = true
-			break
-		}
-	}
-
-	if !found {
-		return nil, fmt.Errorf("no MJPEG format found for device")
-	}
-
-	// Open the device temporarily with buffer for multiple frames
-	camera, err := device.Open(devName,
-		device.WithIOType(v4l2.IOTypeMMAP),
-		device.WithPixFormat(v4l2.PixFormat{
-			PixelFormat: v4l2.PixelFmtMJPEG,
-			Width:       uint32(width),
-			Height:      uint32(height),
-			Field:       v4l2.FieldAny,
-		}),
-		device.WithFPS(uint32(fps)),
-		device.WithBufferSize(2), // Buffer size for frame capture
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open video device for screenshot: %w", err)
-	}
-	defer camera.Close()
-
-	// Start capture
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), screenshotWait)
 	defer cancel()
-
-	if err := camera.Start(ctx); err != nil {
-		return nil, fmt.Errorf("failed to start capture: %w", err)
+	picture, err := i.pictures.Fresh(ctx, maxScreenshotAge)
+	if err != nil {
+		return nil, errors.New("the capture card sends no picture")
 	}
-
-	// Get frames channel
-	frames := camera.GetOutput()
-
-	// Flush the first 5 frames as they may be blank/invalid
-	log.Printf("Flushing first 5 frames from newly opened device...")
-	for i := 0; i < 5; i++ {
-		select {
-		case <-frames:
-			// Discard this frame
-		case <-ctx.Done():
-			return nil, fmt.Errorf("timeout flushing initial frames")
-		}
-	}
-
-	// Now get the actual screenshot frame
-	select {
-	case frame := <-frames:
-		if len(frame) > 0 && isJPEG(frame) {
-			log.Printf("Screenshot captured successfully from device")
-			return frame, nil
-		}
-		return nil, fmt.Errorf("invalid frame captured")
-	case <-ctx.Done():
-		return nil, fmt.Errorf("timeout capturing screenshot")
-	}
+	return picture.JPEG, nil
 }
 
 // ServeScreenshot serves a single JPEG screenshot via HTTP
@@ -819,7 +587,7 @@ func (i *Instance) ServeScreenshot(w http.ResponseWriter, req *http.Request) {
 
 		// Return a placeholder error image
 		w.Header().Set("Content-Type", "image/jpeg")
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusServiceUnavailable)
 
 		// Create a simple error placeholder image
 		img := image.NewRGBA(image.Rect(0, 0, 320, 240))

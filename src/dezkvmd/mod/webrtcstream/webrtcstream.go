@@ -51,17 +51,20 @@ type Options struct {
 	Backend     videnc.Backend
 	Variant     videnc.Variant
 	BitrateKbps int
-	// STUNServers used for ICE. Leave empty for host candidates only.
+	// STUNServers used for ICE, as "stun:host:port". Without one only the
+	// addresses of this host are offered.
 	STUNServers []string
 
 	// Audio, when set and the browser's offer has an audio section, adds an
 	// Opus audio track fed from this source.
 	Audio            AudioSource
 	AudioBitrateKbps int
-}
 
-// DefaultSTUNServers gives remote clients a chance to connect across NAT.
-var DefaultSTUNServers = []string{"stun:stun.l.google.com:19302"}
+	// Allowed ends the session when it ends. Release, when set, is called once
+	// nothing needs Allowed any more, also when the session does not start.
+	Allowed context.Context
+	Release func()
+}
 
 // Session is one active WebRTC video streaming session.
 type Session struct {
@@ -70,7 +73,9 @@ type Session struct {
 	videoTrack *webrtc.TrackLocalStaticSample
 	audioTrack *webrtc.TrackLocalStaticSample // nil when not sending audio
 	audioCmd   *exec.Cmd                      // ffmpeg Opus encoder
+	sentAt     time.Time                      // when the last picture was sent
 	cancel     context.CancelFunc
+	release    func()
 
 	mu     sync.Mutex
 	closed bool
@@ -89,6 +94,30 @@ type Session struct {
 // offer and starts pumping frames. The returned answer must be delivered
 // back to the browser.
 func StartSession(src FrameSource, offerSDP string, opt Options) (*Session, *webrtc.SessionDescription, error) {
+	release := opt.Release
+	if release == nil {
+		release = func() {}
+	}
+	session, answer, err := startSession(src, offerSDP, opt)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	stop := func() bool { return true }
+	if opt.Allowed != nil {
+		stop = context.AfterFunc(opt.Allowed, session.Close)
+	}
+	session.mu.Lock()
+	over := session.closed // it can end while it starts
+	session.release = func() { stop(); release() }
+	session.mu.Unlock()
+	if over {
+		session.release()
+	}
+	return session, answer, nil
+}
+
+func startSession(src FrameSource, offerSDP string, opt Options) (*Session, *webrtc.SessionDescription, error) {
 	width, height, fps := src.GetCaptureDims()
 	if fps <= 0 {
 		fps = 25
@@ -112,11 +141,7 @@ func StartSession(src FrameSource, offerSDP string, opt Options) (*Session, *web
 
 	// --- Peer connection ----------------------------------------------
 	iceServers := []webrtc.ICEServer{}
-	stuns := opt.STUNServers
-	if stuns == nil {
-		stuns = DefaultSTUNServers
-	}
-	for _, s := range stuns {
+	for _, s := range opt.STUNServers {
 		iceServers = append(iceServers, webrtc.ICEServer{URLs: []string{s}})
 	}
 
@@ -172,7 +197,7 @@ func StartSession(src FrameSource, offerSDP string, opt Options) (*Session, *web
 	})
 
 	// --- Encoded stream -> RTP track -----------------------------------
-	go session.pumpEncodedStream(fps)
+	go session.pumpPictures()
 
 	// --- Capture frames -> encoder --------------------------------------
 	// A tiny buffered channel decouples the capture rate from the encoder:
@@ -264,6 +289,47 @@ func isFirstSliceOfFrame(nalData []byte) bool {
 	return len(nalData) >= 2 && nalData[1]&0x80 != 0
 }
 
+// sendPicture sends one picture with the time that it is sent. With a fixed
+// duration per picture the clock of the video runs slow when fewer come than
+// the capture card is set to, and browsers use that clock to decide how long
+// they hold a picture back.
+func (s *Session) sendPicture(data []byte) error {
+	now := time.Now()
+	if !s.sentAt.IsZero() {
+		// Without data this only moves the clock
+		if err := s.videoTrack.WriteSample(media.Sample{Duration: now.Sub(s.sentAt)}); err != nil {
+			return err
+		}
+	}
+	s.sentAt = now
+	return s.videoTrack.WriteSample(media.Sample{Data: data})
+}
+
+// pumpPictures sends what comes out of the encoder until it ends.
+func (s *Session) pumpPictures() {
+	enc, ok := s.encoder.(videnc.PictureEncoder)
+	if !ok {
+		s.pumpEncodedStream()
+		return
+	}
+	for {
+		picture, err := enc.NextPicture()
+		if err == io.EOF {
+			return
+		}
+		if err == nil {
+			err = s.sendPicture(picture)
+		}
+		if err != nil {
+			if !s.isClosed() {
+				log.Printf("WebRTC video ended: %v\n", err)
+				s.Close()
+			}
+			return
+		}
+	}
+}
+
 // pumpEncodedStream reads H.264 NAL units from the encoder and writes them
 // into the RTP track, aggregated into complete access units (one sample per
 // video frame).
@@ -272,7 +338,7 @@ func isFirstSliceOfFrame(nalData []byte) bool {
 // (e.g. libx264's zerolatency tune uses sliced threads), and writing each
 // NAL as its own timestamped sample makes the browser treat every slice as
 // a separate frame — the picture decodes partially and then freezes.
-func (s *Session) pumpEncodedStream(fps int) {
+func (s *Session) pumpEncodedStream() {
 	reader, err := h264reader.NewReader(s.encoder.Output())
 	if err != nil {
 		log.Printf("WebRTC h264 reader init failed: %v\n", err)
@@ -280,7 +346,6 @@ func (s *Session) pumpEncodedStream(fps int) {
 		return
 	}
 
-	frameDuration := time.Second / time.Duration(fps)
 	startCode := []byte{0x00, 0x00, 0x00, 0x01}
 
 	var accessUnit []byte // Annex-B concatenation of the current frame's NALs
@@ -290,10 +355,7 @@ func (s *Session) pumpEncodedStream(fps int) {
 		if len(accessUnit) == 0 {
 			return true
 		}
-		writeErr := s.videoTrack.WriteSample(media.Sample{
-			Data:     accessUnit,
-			Duration: frameDuration,
-		})
+		writeErr := s.sendPicture(accessUnit)
 		accessUnit = nil
 		auHasSlice = false
 		if writeErr != nil && !s.isClosed() {
@@ -372,7 +434,11 @@ func (s *Session) Close() {
 		return
 	}
 	s.closed = true
+	release := s.release
 	s.mu.Unlock()
+	if release != nil {
+		release()
+	}
 
 	s.cancel()
 	if s.encoder != nil {

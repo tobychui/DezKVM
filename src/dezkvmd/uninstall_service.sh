@@ -2,15 +2,17 @@
 #
 # uninstall_service.sh
 #
-# Stops and removes the dezkvmd systemd service installed by
-# install_service.sh. The dezkvmd folder, its config (users, preferences,
-# certificates) and the binary are kept.
+# Undoes install_service.sh: stops and removes the dezkvmd systemd services with
+# their user, and the hardware encoder support if you agree. The dezkvmd folder with the binary
+# and its config (password, preferences, certificates) is kept, delete it by
+# hand to remove everything. Installed packages are kept too.
 #
 # Usage:
 #   sudo ./uninstall_service.sh [options]
 #
 # Options:
-#   -y, --yes          Answer yes to every question
+#   -y, --yes          Answer yes to every question (keeps the Rockchip ffmpeg
+#                      build, see --purge-ffmpeg)
 #   --purge-ffmpeg     Also remove the Rockchip ffmpeg build in /opt/ffmpeg-rkmpp
 #   --dry-run          Show what would be done without changing anything
 #   -h, --help         Show this help
@@ -19,7 +21,13 @@ set -euo pipefail
 
 SERVICE_NAME=dezkvmd
 UNIT_FILE=/etc/systemd/system/${SERVICE_NAME}.service
+HELPER_NAME=dezkvmd-helper
+HELPER_FILE=/etc/systemd/system/${HELPER_NAME}.service
+UDEV_FILE=/etc/udev/rules.d/60-dezkvm.rules
+APP_USER=dezkvm
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 RKMPP_PREFIX=/opt/ffmpeg-rkmpp
+CEDRUS_PREFIX=/opt/cedrus-h264-enc
 
 ASSUME_YES=0
 PURGE_FFMPEG=0
@@ -62,13 +70,27 @@ if [[ -f $UNIT_FILE ]] || systemctl list-unit-files "${SERVICE_NAME}.service" 2>
     installed_from=$(sed -n 's/^WorkingDirectory=//p' "$UNIT_FILE" 2>/dev/null || true)
     log "Removing the ${SERVICE_NAME} service${installed_from:+ (installed from ${installed_from})}"
     run systemctl stop "$SERVICE_NAME" || true
+    run systemctl stop "$HELPER_NAME" 2>/dev/null || true
     run systemctl disable "$SERVICE_NAME" || true
-    run rm -f "$UNIT_FILE"
+    run rm -f "$UNIT_FILE" "$HELPER_FILE" "$UDEV_FILE"
     run systemctl daemon-reload
-    run systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
+    run systemctl reset-failed "$SERVICE_NAME" "$HELPER_NAME" 2>/dev/null || true
+    # The settings and images go to the owner of the folder
+    if [[ -n $installed_from && -d $installed_from ]]; then
+        for folder in config isostore thumb; do
+            [[ ! -d "$installed_from/$folder" ]] || run chown -RHh "$(stat -c %u:%g "$installed_from")" "$installed_from/$folder"
+        done
+    fi
+    if id "$APP_USER" >/dev/null 2>&1; then
+        run userdel "$APP_USER" || warn "the user ${APP_USER} is still there"
+    fi
     log "Service removed. The dezkvmd folder and its config were kept; run it by hand with ./start.sh"
 else
     log "The ${SERVICE_NAME} service is not installed"
+fi
+
+if [[ -d $CEDRUS_PREFIX ]] && ask "Also remove the Allwinner hardware encoder driver and go back to the standard one?" y; then
+    run bash "${SCRIPT_DIR}/platforms/allwinner/cedrus-h264-enc/install_driver.sh" --uninstall
 fi
 
 # The hardware encoder ffmpeg is shared by every checkout, so only remove it when asked

@@ -10,11 +10,13 @@ package dezkvm
 	for audio, the capture card's audio is sent as Opus on the same peer
 	connection instead of over the audio websocket.
 
-	Only one WebRTC session runs per instance; a new offer replaces the
-	previous session, mirroring the MJPEG stream takeover behaviour.
+	Only one WebRTC session runs per instance, for the main page (see desk.go).
+	A new offer replaces the previous session. Everybody else can watch over
+	MJPEG.
 */
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -27,10 +29,25 @@ import (
 // closeWebRTCSession tears down the active WebRTC session of an instance,
 // if any. Called on new offers, stream reconfiguration and instance stop.
 func (i *UsbKvmDeviceInstance) closeWebRTCSession() {
-	if i.webrtcSession != nil {
-		i.webrtcSession.Close()
-		i.webrtcSession = nil
-		i.webrtcClientID = ""
+	i.webrtcMu.Lock()
+	client := i.webrtcClientID
+	i.webrtcMu.Unlock()
+	i.closeWebRTCSessionOf(client)
+}
+
+// closeWebRTCSessionOf leaves the session alone if another page has started a
+// new one meanwhile.
+func (i *UsbKvmDeviceInstance) closeWebRTCSessionOf(client string) {
+	i.webrtcMu.Lock()
+	if i.webrtcClientID != client {
+		i.webrtcMu.Unlock()
+		return
+	}
+	session := i.webrtcSession
+	i.webrtcSession, i.webrtcClientID = nil, ""
+	i.webrtcMu.Unlock()
+	if session != nil {
+		session.Close()
 	}
 }
 
@@ -42,21 +59,30 @@ func (i *UsbKvmDeviceInstance) closeWebRTCSession() {
 //	  "encoder": "auto|intel-vaapi|rkmpp|v4l2m2m|software",   (optional, falls back to preferences)
 //	  "variant": "raspberrypi|orangepi",                (optional)
 //	  "bitrate_kbps": 4000,                             (optional)
-//	  "client_id": "<random per page load>",            (optional, see session_owner.go)
+//	  "client_id": "<random per page load>",            (optional, see desk.go)
 //	  "audio": true,                                    (optional, send Opus audio too)
 //	  "audio_quality": "low|standard|high"              (optional, Opus bitrate)
 //	}
 //
 // Response: {"sdp": "<answer sdp>", "encoder_name": "...", "audio": true|false,
 // "audio_error": "<why audio is not sent>"}
-func (d *DezkVM) HandleWebRTCOffer(w http.ResponseWriter, r *http.Request, instanceUuid string) {
-	targetInstance, err := d.GetInstanceByUUID(instanceUuid)
-	if err != nil {
-		http.Error(w, "Instance with specified UUID not found", http.StatusNotFound)
+//
+// The session ends when allowed does. release is called when nothing needs
+// allowed any more.
+func (d *DezkVM) HandleWebRTCOffer(w http.ResponseWriter, r *http.Request, instanceUuid string, allowed context.Context, release func()) {
+	started := false
+	defer func() {
+		if !started {
+			release()
+		}
+	}()
+	targetInstance, ok := d.portOrError(w, instanceUuid)
+	if !ok {
 		return
 	}
-	if targetInstance.usbCaptureDevice == nil || !targetInstance.usbCaptureDevice.Capturing {
-		http.Error(w, "Video capture is not running", http.StatusServiceUnavailable)
+	capture, err := targetInstance.captureDevice(true)
+	if err != nil {
+		unavailable(w, err)
 		return
 	}
 
@@ -75,10 +101,7 @@ func (d *DezkVM) HandleWebRTCOffer(w http.ResponseWriter, r *http.Request, insta
 	}
 
 	// Fill unset fields from the stored preferences.
-	prefs := targetInstance.Preferences
-	if prefs == nil {
-		prefs = DefaultPreferences()
-	}
+	prefs := targetInstance.Preferences()
 	if req.Encoder == "" {
 		req.Encoder = prefs.VideoEncoder
 	}
@@ -94,10 +117,10 @@ func (d *DezkVM) HandleWebRTCOffer(w http.ResponseWriter, r *http.Request, insta
 		variant = videnc.Variant(req.Variant)
 	}
 
-	// This page takes over the session, then replaces any previous stream.
+	// There is one encoder and one sound capture, for the main page
 	clientID := req.ClientID
-	if err := targetInstance.claimVideo(clientID); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+	if !targetInstance.desk.IsMain(clientID) {
+		http.Error(w, "another page has the WebRTC stream", http.StatusConflict)
 		return
 	}
 	targetInstance.closeWebRTCSession()
@@ -106,13 +129,19 @@ func (d *DezkVM) HandleWebRTCOffer(w http.ResponseWriter, r *http.Request, insta
 		Backend:     backend,
 		Variant:     variant,
 		BitrateKbps: req.BitrateKbps,
+		Allowed:     allowed,
+		Release:     release,
+	}
+	if stun := d.option.Settings.Host().STUNServer; stun != "" {
+		opts.STUNServers = []string{"stun:" + stun}
 	}
 	if req.Audio {
-		opts.Audio = targetInstance.usbCaptureDevice
+		opts.Audio = capture
 		opts.AudioBitrateKbps = webrtcstream.AudioBitrateForQuality(req.AudioQuality)
 	}
 
-	session, answer, err := webrtcstream.StartSession(targetInstance.usbCaptureDevice, req.SDP, opts)
+	started = true
+	session, answer, err := webrtcstream.StartSession(capture, req.SDP, opts)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, videnc.ErrBackendUnavailable) {
@@ -121,8 +150,14 @@ func (d *DezkVM) HandleWebRTCOffer(w http.ResponseWriter, r *http.Request, insta
 		http.Error(w, "Failed to start WebRTC session: "+err.Error(), status)
 		return
 	}
+	targetInstance.webrtcMu.Lock()
+	previous := targetInstance.webrtcSession
 	targetInstance.webrtcSession = session
 	targetInstance.webrtcClientID = clientID
+	targetInstance.webrtcMu.Unlock()
+	if previous != nil {
+		previous.Close() // another page started one at the same moment
+	}
 
 	audioInfo := "no audio"
 	if session.HasAudio {
@@ -144,12 +179,14 @@ func (d *DezkVM) HandleWebRTCOffer(w http.ResponseWriter, r *http.Request, insta
 // taken over must not end the new owner's stream when it switches modes or
 // goes away.
 func (d *DezkVM) HandleWebRTCStop(w http.ResponseWriter, r *http.Request, instanceUuid string) {
-	targetInstance, err := d.GetInstanceByUUID(instanceUuid)
-	if err != nil {
-		http.Error(w, "Instance with specified UUID not found", http.StatusNotFound)
+	targetInstance, ok := d.portOrError(w, instanceUuid)
+	if !ok {
 		return
 	}
-	if clientID := clientIDFromRequest(r); clientID != "" && clientID != targetInstance.webrtcClientID {
+	targetInstance.webrtcMu.Lock()
+	owner := targetInstance.webrtcClientID
+	targetInstance.webrtcMu.Unlock()
+	if clientID := clientIDFromRequest(r); clientID != "" && clientID != owner {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "not_owner"})
 		return

@@ -76,6 +76,8 @@ type DiskInfo struct {
 	Size       uint64          // Size in bytes
 	PTUUID     string          // Partition Table UUID (empty for unpartitioned disks)
 	UUID       string          // Filesystem UUID (set on unpartitioned disks such as exFAT; empty otherwise)
+	FSType     string          // Filesystem type of an unpartitioned disk
+	Label      string          // Filesystem label of an unpartitioned disk
 	Partitions []PartitionInfo // List of partitions on this disk
 }
 
@@ -117,6 +119,8 @@ func GetDiskInfoFromDevicePath(devicePath string) (*DiskInfo, error) {
 		Size:   parseSize(dev.Size),
 		PTUUID: derefStr(dev.PTUUID),
 		UUID:   derefStr(dev.UUID),
+		FSType: derefStr(dev.FSType),
+		Label:  derefStr(dev.Label),
 	}
 
 	for _, child := range dev.Children {

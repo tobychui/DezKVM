@@ -19,6 +19,7 @@ import (
 	"io"
 	"log"
 	"os/exec"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -80,6 +81,23 @@ func commonOutputArgs() []string {
 		"-f", "h264",
 		"pipe:1",
 	}
+}
+
+// compatibleArgs adapts args when bin is an ffmpeg before 5.1 (Debian 11 has
+// 4.3). It refuses to start with -fps_mode, which was called -vsync, and does
+// not pass the range set by limitedRange and the colour matrix of the JPEG
+// frames on to the encoder.
+func compatibleArgs(bin string, args []string) []string {
+	i := slices.Index(args, "-fps_mode")
+	if i < 0 || !ffmpegBinNeedsVsync(bin) {
+		return args
+	}
+	args = slices.Clone(args)
+	args[i] = "-vsync"
+	if slices.Contains(args, "h264") {
+		args = slices.Insert(args, i, "-color_range", "tv", "-colorspace", "bt470bg")
+	}
+	return args
 }
 
 // buildIntelVAAPIArgs builds the ffmpeg arguments for the Intel iGPU backend.
@@ -170,8 +188,9 @@ type ffmpegEncoder struct {
 	closed   bool
 	restarts int // consecutive stall restarts without output in between
 
-	lastIn  atomic.Int64 // unix nanos of the last frame written
-	lastOut atomic.Int64 // unix nanos of the last encoded output
+	lastIn    atomic.Int64 // unix nanos of the last frame written
+	resumedAt atomic.Int64 // unix nanos of the first frame after a pause
+	lastOut   atomic.Int64 // unix nanos of the last encoded output
 
 	droppedFrames atomic.Int64
 	lastDropLog   atomic.Int64
@@ -194,7 +213,7 @@ func newFFmpegEncoder(name string, args []string) *ffmpegEncoder {
 // newFFmpegEncoderBin is newFFmpegEncoder with a specific ffmpeg binary, for
 // backends that need a non-default ffmpeg build.
 func newFFmpegEncoderBin(name, bin string, args []string) *ffmpegEncoder {
-	return &ffmpegEncoder{name: name, bin: bin, args: args, done: make(chan struct{})}
+	return &ffmpegEncoder{name: name, bin: bin, args: compatibleArgs(bin, args), done: make(chan struct{})}
 }
 
 func (e *ffmpegEncoder) Name() string { return e.name }
@@ -286,6 +305,9 @@ func (e *ffmpegEncoder) watchdog() {
 		if p.startedAt.After(silentSince) {
 			silentSince = p.startedAt
 		}
+		if resumed := time.Unix(0, e.resumedAt.Load()); resumed.After(silentSince) {
+			silentSince = resumed
+		}
 		if e.closed || !feeding || now.Sub(silentSince) < stallTimeout {
 			e.mu.Unlock()
 			continue
@@ -331,7 +353,11 @@ func (e *ffmpegEncoder) WriteFrame(frame []byte) error {
 
 	// Write without holding the lock: a hung ffmpeg can block the pipe, and
 	// the watchdog must still be able to replace it.
-	e.lastIn.Store(time.Now().UnixNano())
+	// No frames come while the capture card is unplugged. That is no stall.
+	now := time.Now().UnixNano()
+	if now-e.lastIn.Swap(now) > int64(time.Second) {
+		e.resumedAt.Store(now)
+	}
 	if _, err := p.stdin.Write(frame); err != nil {
 		e.mu.Lock()
 		replaced := e.proc != p && !e.closed

@@ -7,8 +7,8 @@ package storage
 	Supported filesystems: fat32, exfat, ext4, ntfs.
 
 	A disk can be formatted either with a single partition spanning the whole
-	device (FormatDisk) or with a user-defined partition layout of up to
-	MaxPartitions partitions (FormatDiskParts).
+	device or with a user-defined partition layout of up to MaxPartitions
+	partitions.
 
 	All operations use exec.Command with explicit argument lists (never a shell
 	string) to prevent command-injection attacks.  The filesystem type and
@@ -34,6 +34,9 @@ var SupportedFilesystems = []string{"fat32", "exfat", "ext4", "ntfs"}
 // Four keeps the layout valid for both msdos (primary-partition limit) and gpt.
 const MaxPartitions = 4
 
+// maxMBRBytes is where an msdos partition table ends: 2^32 sectors of 512 bytes.
+const maxMBRBytes = uint64(1) << 41
+
 // labelMaxLen defines the maximum label length per filesystem type.
 var labelMaxLen = map[string]int{
 	"fat32": 11,
@@ -56,6 +59,8 @@ type PartitionSpec struct {
 // FormatPreview describes the partition layout that FormatDiskParts would
 // produce, without actually writing anything to the disk.
 type FormatPreview struct {
+	Model      string             `json:"model"`
+	Current    []PreviewPartition `json:"current"`     // what is on the disk now
 	Disk       string             `json:"disk"`        // e.g. "/dev/sda"
 	DiskSizeB  uint64             `json:"disk_size_b"` // total disk size in bytes
 	PartTable  string             `json:"part_table"`  // "gpt" or "msdos"
@@ -126,15 +131,22 @@ func partTableForFS(fs string) string {
 // resolvePartTable maps the user-requested partition table string to a
 // canonical parted label type.  An empty string selects automatically:
 // single-partition layouts use the per-filesystem default, multi-partition
-// layouts use msdos for maximum compatibility.
-func resolvePartTable(requested string, firstFS string, partitionCount int) (string, error) {
+// layouts use msdos for maximum compatibility.  A disk that is too large for
+// msdos gets gpt.
+func resolvePartTable(requested string, diskSizeB uint64, firstFS string, partitionCount int) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(requested)) {
 	case "", "auto":
+		if diskSizeB > maxMBRBytes {
+			return "gpt", nil
+		}
 		if partitionCount == 1 {
 			return partTableForFS(firstFS), nil
 		}
 		return "msdos", nil
 	case "msdos", "mbr":
+		if diskSizeB > maxMBRBytes {
+			return "", errors.New("the disk is larger than 2 TB, it needs a GPT partition table")
+		}
 		return "msdos", nil
 	case "gpt":
 		return "gpt", nil
@@ -264,6 +276,9 @@ func computeLayout(diskPath string, diskSizeB uint64, parts []PartitionSpec) ([]
 				return nil, fmt.Errorf("partition %d: requested layout exceeds the disk size (%d MiB)", i+1, diskMiB)
 			}
 			entry.endMiB = end
+			if end == diskMiB {
+				entry.endMiB = 0 // to the end, where gpt keeps its second table
+			}
 			entry.sizeB = p.SizeMB * mib
 			cursor = end
 		}
@@ -291,12 +306,18 @@ func GetFormatPreviewParts(devicePath, partTable string, parts []PartitionSpec) 
 		return nil, err
 	}
 
-	ptType, err := resolvePartTable(partTable, layout[0].fs, len(layout))
+	ptType, err := resolvePartTable(partTable, diskSize, layout[0].fs, len(layout))
 	if err != nil {
 		return nil, err
 	}
 
+	info, err := GetDiskInfoFromDevicePath(diskPath)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the partitions of %s: %w", diskPath, err)
+	}
 	preview := &FormatPreview{
+		Model:     strings.TrimSpace(info.Model),
+		Current:   currentPartitions(info),
 		Disk:      diskPath,
 		DiskSizeB: diskSize,
 		PartTable: ptType,
@@ -315,6 +336,19 @@ func GetFormatPreviewParts(devicePath, partTable string, parts []PartitionSpec) 
 	return preview, nil
 }
 
+// currentPartitions lists what is on the disk. A file system without a
+// partition table counts as one partition.
+func currentPartitions(info *DiskInfo) []PreviewPartition {
+	list := []PreviewPartition{}
+	for _, p := range info.Partitions {
+		list = append(list, PreviewPartition{Name: "/dev/" + p.Name, SizeB: p.Size, FSType: p.FSType, Label: p.Label})
+	}
+	if len(list) == 0 && info.FSType != "" {
+		list = append(list, PreviewPartition{Name: "/dev/" + info.Name, SizeB: info.Size, FSType: info.FSType, Label: info.Label})
+	}
+	return list
+}
+
 // GetFormatPreview returns the single-partition layout that FormatDisk would
 // create, without modifying the disk.
 func GetFormatPreview(devicePath, fsType, label string) (*FormatPreview, error) {
@@ -325,14 +359,16 @@ func GetFormatPreview(devicePath, fsType, label string) (*FormatPreview, error) 
 //
 // The sequence of operations is:
 //  1. Unmount every mounted partition on the disk.
-//  2. Write a fresh partition table with parted.
+//  2. Clear old marks with wipefs and write a fresh partition table with parted.
 //  3. Create one primary partition per requested spec.
 //  4. Run the appropriate mkfs tool on every new partition.
 //
 // The disk must be on the KVM side (i.e. not currently connected to the remote
 // host) before this function is called – that invariant is enforced by the
 // handler layer.
-func FormatDiskParts(devicePath, partTable string, parts []PartitionSpec) error {
+//
+// owner may write to a new ext4 filesystem, the others do not know owners.
+func FormatDiskParts(devicePath, partTable string, parts []PartitionSpec, owner Owner) error {
 	diskPath, err := resolveToDisk(devicePath)
 	if err != nil {
 		return fmt.Errorf("cannot resolve device path: %w", err)
@@ -348,7 +384,7 @@ func FormatDiskParts(devicePath, partTable string, parts []PartitionSpec) error 
 		return err
 	}
 
-	ptType, err := resolvePartTable(partTable, layout[0].fs, len(layout))
+	ptType, err := resolvePartTable(partTable, diskSize, layout[0].fs, len(layout))
 	if err != nil {
 		return err
 	}
@@ -358,7 +394,11 @@ func FormatDiskParts(devicePath, partTable string, parts []PartitionSpec) error 
 		return fmt.Errorf("failed to unmount partitions: %w", err)
 	}
 
-	// Step 2 – create a new partition table.
+	// Step 2 – create a new partition table.  An image that was written before
+	// leaves its own marks, which other computers would still find.
+	if err := runCmd("wipefs", "-a", diskPath); err != nil {
+		return fmt.Errorf("wipefs failed: %w", err)
+	}
 	if err := runCmd("parted", "-s", diskPath, "mklabel", ptType); err != nil {
 		return fmt.Errorf("parted mklabel failed: %w", err)
 	}
@@ -393,7 +433,7 @@ func FormatDiskParts(devicePath, partTable string, parts []PartitionSpec) error 
 
 	// Step 4 – format every new partition.
 	for _, entry := range layout {
-		if err := makeFilesystem(entry.path, entry.fs, entry.label); err != nil {
+		if err := makeFilesystem(entry.path, entry.fs, entry.label, owner); err != nil {
 			return err
 		}
 	}
@@ -401,15 +441,9 @@ func FormatDiskParts(devicePath, partTable string, parts []PartitionSpec) error 
 	return nil
 }
 
-// FormatDisk formats devicePath with a single partition spanning the whole
-// disk using the requested filesystem.
-func FormatDisk(devicePath, fsType, label string) error {
-	return FormatDiskParts(devicePath, "", []PartitionSpec{{Filesystem: fsType, Label: label}})
-}
-
 // makeFilesystem runs the mkfs tool matching fs on partPath.  fs must already
 // be validated against SupportedFilesystems.
-func makeFilesystem(partPath, fs, lbl string) error {
+func makeFilesystem(partPath, fs, lbl string, owner Owner) error {
 	switch fs {
 	case "fat32":
 		args := []string{"-F", "32"}
@@ -432,7 +466,7 @@ func makeFilesystem(partPath, fs, lbl string) error {
 		}
 
 	case "ext4":
-		args := []string{"-F"} // -F: force (non-interactive)
+		args := []string{"-F", "-E", fmt.Sprintf("root_owner=%d:%d", owner.UID, owner.GID)} // -F: force (non-interactive)
 		if lbl != "" {
 			args = append(args, "-L", lbl)
 		}

@@ -17,14 +17,33 @@ import (
 	"strings"
 )
 
+// safeOptions keep a foreign drive from bringing device files and programs with
+// special rights onto this host.
+const safeOptions = "nodev,nosuid,noexec"
+
+// Owner is who may write to a drive. The zero value is root.
+type Owner struct{ UID, GID int }
+
+// options give the files of a filesystem without owners to o. The others keep
+// the owners that are written on the drive.
+func (o Owner) options(fsType string) string {
+	switch fsType {
+	case "vfat", "msdos", "exfat", "ntfs", "iso9660":
+		if o.UID != 0 {
+			return fmt.Sprintf("%s,uid=%d,gid=%d", safeOptions, o.UID, o.GID)
+		}
+	}
+	return safeOptions
+}
+
 // MountDevice mounts device at mountPoint with UTF-8 file name options for
 // its filesystem. If the filesystem driver rejects those options, it falls
 // back to a plain mount so the drive is still usable.
-func MountDevice(device string, mountPoint string) error {
+func MountDevice(device, mountPoint string, owner Owner) error {
 	fsType := getFSType(device)
 	opts := utf8MountArgs(fsType)
 	if len(opts) > 0 {
-		args := append(append([]string{}, opts...), device, mountPoint)
+		args := append(append([]string{}, opts...), "-o", owner.options(fsType), device, mountPoint)
 		out, err := exec.Command("mount", args...).CombinedOutput()
 		if err == nil {
 			return nil
@@ -33,7 +52,7 @@ func MountDevice(device string, mountPoint string) error {
 			device, fsType, err, strings.TrimSpace(string(out)))
 	}
 
-	out, err := exec.Command("mount", device, mountPoint).CombinedOutput()
+	out, err := exec.Command("mount", "-o", owner.options(fsType), device, mountPoint).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("mount %s → %s: %w — %s", device, mountPoint, err, strings.TrimSpace(string(out)))
 	}

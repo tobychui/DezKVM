@@ -1,65 +1,89 @@
 package isostore
 
 /*
-	isostore.go
+	isostore.go - the image library
 
-	Host-side ISO / disk-image library for DezKVM.  Uploaded images are stored
-	flat inside a single directory on the KVM host so they can be re-used later
-	(e.g. written to a KVM port's USB mass-storage device for a remote OS
-	reinstall).  Only .iso and .img files are accepted.
+	Images are stored in one folder of the KVM host and can be written to the
+	USB drive of any port unit. Only .iso and .img files are accepted. How they
+	get here is in uploads.go.
 
-	The Manager also exposes the HTTP handlers used by the /api/v1/iso/*
-	endpoints; thin wrappers in the main package register the routes.
+	Files that start with a dot are not images: .info.json keeps what is known
+	about the images, .uploads has what did not arrive completely yet.
 */
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
+
+	"imuslab.com/dezkvm/dezkvmd/mod/upload"
+	"imuslab.com/dezkvm/dezkvmd/mod/winusb"
 )
 
-// uploadTempSuffix marks partially uploaded files; they are hidden from List
-// and cleaned up on startup.
-const uploadTempSuffix = ".part"
+const (
+	infoFile = ".info.json"
+
+	// oldTempSuffix marked unfinished uploads of earlier versions
+	oldTempSuffix = ".part"
+)
+
+// ErrNotFound is returned for an image or upload that is not here.
+var ErrNotFound = errors.New("not found")
 
 // Entry describes one stored image file.
 type Entry struct {
 	Name    string    `json:"name"`
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"mod_time"`
+	SHA256  string    `json:"sha256,omitempty"` // not for files that somebody put into the folder
+	User    string    `json:"user,omitempty"`   // who added it
+	// Kind tells how it gets onto a USB drive, see mod/winusb
+	Kind winusb.Kind `json:"kind,omitempty"`
 }
 
 // Manager provides access to the ISO storage directory.
 type Manager struct {
-	Dir string // absolute or relative path of the storage directory
+	dir     string
+	changed func()
+
+	store *upload.Store // of the uploads
+
+	mu   sync.Mutex
+	info map[string]Entry // by name, only right if size and time still fit
 }
 
-// NewManager creates the storage directory when missing and removes stale
-// temporary upload files left over from a previous run.
-func NewManager(dir string) (*Manager, error) {
+// NewManager creates the storage directory when missing. changed is called
+// whenever images or uploads come, go or change.
+func NewManager(dir string, changed func()) (*Manager, error) {
 	if dir == "" {
 		return nil, errors.New("iso store directory not specified")
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create iso store directory %s: %w", dir, err)
 	}
-	m := &Manager{Dir: dir}
-
-	// Remove leftover partial uploads.
+	m := &Manager{dir: dir, changed: changed, info: map[string]Entry{}}
+	if raw, err := os.ReadFile(filepath.Join(dir, infoFile)); err == nil {
+		_ = json.Unmarshal(raw, &m.info) // without it only the hashes are missing
+	}
 	if entries, err := os.ReadDir(dir); err == nil {
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), uploadTempSuffix) {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), oldTempSuffix) {
 				_ = os.Remove(filepath.Join(dir, e.Name()))
 			}
 		}
+	}
+	if err := m.openStore(); err != nil {
+		return nil, fmt.Errorf("failed to open iso store directory %s: %w", dir, err)
 	}
 	return m, nil
 }
@@ -71,7 +95,7 @@ func SanitizeName(name string) (string, error) {
 	if name == "" {
 		return "", errors.New("empty file name")
 	}
-	if strings.ContainsAny(name, "/\\") || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
+	if strings.ContainsAny(name, "/\\\x00") || name != filepath.Base(name) || strings.HasPrefix(name, ".") || len(name) > 240 {
 		return "", errors.New("invalid file name")
 	}
 	ext := strings.ToLower(filepath.Ext(name))
@@ -81,132 +105,182 @@ func SanitizeName(name string) (string, error) {
 	return name, nil
 }
 
-// GetPath returns the absolute path of a stored image, verifying that the
-// file exists.
+// GetPath returns the path of a stored image, verifying that the file exists.
 func (m *Manager) GetPath(name string) (string, error) {
 	clean, err := SanitizeName(name)
 	if err != nil {
 		return "", err
 	}
-	fullPath := filepath.Join(m.Dir, clean)
-	info, err := os.Stat(fullPath)
-	if err != nil {
-		return "", fmt.Errorf("image %s not found", clean)
-	}
-	if info.IsDir() {
-		return "", fmt.Errorf("image %s not found", clean)
+	fullPath := filepath.Join(m.dir, clean)
+	if info, err := os.Stat(fullPath); err != nil || info.IsDir() {
+		return "", fmt.Errorf("image %s %w", clean, ErrNotFound)
 	}
 	return fullPath, nil
 }
 
+func (m *Manager) exists(name string) bool {
+	_, err := m.GetPath(name)
+	return err == nil
+}
+
 // List returns all stored images sorted by name.
 func (m *Manager) List() ([]Entry, error) {
-	dirEntries, err := os.ReadDir(m.Dir)
+	files, err := os.ReadDir(m.dir)
 	if err != nil {
 		return nil, err
 	}
-	result := []Entry{}
-	for _, e := range dirEntries {
-		if e.IsDir() {
-			continue
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result, looked := []Entry{}, false
+	for _, file := range files {
+		if _, err := SanitizeName(file.Name()); err != nil || file.IsDir() {
+			continue // not an image
 		}
-		if _, err := SanitizeName(e.Name()); err != nil {
-			continue // skip temp files and foreign file types
-		}
-		info, err := e.Info()
+		info, err := file.Info()
 		if err != nil {
 			continue
 		}
-		result = append(result, Entry{
-			Name:    e.Name(),
-			Size:    info.Size(),
-			ModTime: info.ModTime(),
-		})
+		e := Entry{Name: file.Name(), Size: info.Size(), ModTime: info.ModTime()}
+		if known := m.info[e.Name]; known.Size == e.Size && known.ModTime.Equal(e.ModTime) {
+			e.SHA256, e.User, e.Kind = known.SHA256, known.User, known.Kind
+		}
+		if e.Kind == "" {
+			if e.Kind = kindOf(filepath.Join(m.dir, e.Name)); e.Kind != "" {
+				m.info[e.Name] = Entry{Size: e.Size, ModTime: e.ModTime, SHA256: e.SHA256, User: e.User, Kind: e.Kind}
+				looked = true
+			}
+		}
+		result = append(result, e)
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	if looked {
+		// Forget what somebody took out of the folder
+		maps.DeleteFunc(m.info, func(name string, _ Entry) bool {
+			return !slices.ContainsFunc(result, func(e Entry) bool { return e.Name == name })
+		})
+		m.saveInfoLocked()
+	}
+	sort.Slice(result, func(i, j int) bool { return strings.ToLower(result[i].Name) < strings.ToLower(result[j].Name) })
 	return result, nil
 }
 
-// SaveStream stores the image content from r under name.  The data is written
-// to a temporary file first and renamed into place on success, so a failed or
-// aborted upload never leaves a truncated image in the library.
-func (m *Manager) SaveStream(name string, r io.Reader) (int64, error) {
-	clean, err := SanitizeName(name)
-	if err != nil {
-		return 0, err
+// Reset forgets who used the library: names of users and uploads that are not
+// complete. With images it deletes all images too. No Manager may be open.
+func Reset(dir string, images bool) error {
+	files, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
-	finalPath := filepath.Join(m.Dir, clean)
-	tempPath := finalPath + uploadTempSuffix
+	if err != nil {
+		return err
+	}
+	problems := []error{os.RemoveAll(filepath.Join(dir, uploadsFolder))}
+	for _, file := range files {
+		_, err := SanitizeName(file.Name())
+		if images && err == nil && !file.IsDir() {
+			problems = append(problems, os.Remove(filepath.Join(dir, file.Name())))
+		}
+	}
+	name := filepath.Join(dir, infoFile)
+	m := &Manager{dir: dir, info: map[string]Entry{}}
+	raw, err := os.ReadFile(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(problems...)
+	}
+	if images || err != nil || json.Unmarshal(raw, &m.info) != nil {
+		return errors.Join(append(problems, os.Remove(name))...)
+	}
+	for image, e := range m.info {
+		e.User = ""
+		m.info[image] = e
+	}
+	m.saveInfoLocked()
+	return errors.Join(problems...)
+}
 
-	out, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+func kindOf(path string) winusb.Kind {
+	f, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return ""
 	}
-	written, err := io.Copy(out, r)
+	defer f.Close()
+	return winusb.Look(f)
+}
+
+// saveInfoLocked keeps what is known about the images. The library works
+// without it, so problems are not reported.
+func (m *Manager) saveInfoLocked() {
+	raw, err := json.MarshalIndent(m.info, "", "  ")
 	if err != nil {
-		out.Close()
-		os.Remove(tempPath)
-		return written, err
+		return
 	}
-	if err := out.Sync(); err != nil {
-		out.Close()
-		os.Remove(tempPath)
-		return written, err
+	name := filepath.Join(m.dir, infoFile)
+	if os.WriteFile(name+".new", raw, 0644) == nil {
+		_ = os.Rename(name+".new", name)
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(tempPath)
-		return written, err
-	}
-	if err := os.Rename(tempPath, finalPath); err != nil {
-		os.Remove(tempPath)
-		return written, err
-	}
-	return written, nil
 }
 
 // Delete removes a stored image.
 func (m *Manager) Delete(name string) error {
+	defer m.changed()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	fullPath, err := m.GetPath(name)
 	if err != nil {
 		return err
 	}
-	return os.Remove(fullPath)
+	if err := os.Remove(fullPath); err != nil {
+		return err
+	}
+	delete(m.info, filepath.Base(fullPath))
+	m.saveInfoLocked()
+	return nil
 }
 
 // Rename renames a stored image; the new name must keep a valid extension.
 func (m *Manager) Rename(oldName, newName string) error {
+	defer m.changed()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	oldPath, err := m.GetPath(oldName)
 	if err != nil {
 		return err
 	}
-	cleanNew, err := SanitizeName(newName)
+	newName, err = SanitizeName(newName)
 	if err != nil {
 		return err
 	}
-	newPath := filepath.Join(m.Dir, cleanNew)
-	if _, err := os.Stat(newPath); err == nil {
-		return fmt.Errorf("an image named %s already exists", cleanNew)
+	if m.exists(newName) {
+		return fmt.Errorf("an image named %s already exists", newName)
 	}
-	return os.Rename(oldPath, newPath)
+	if err := os.Rename(oldPath, filepath.Join(m.dir, newName)); err != nil {
+		return err
+	}
+	oldName = filepath.Base(oldPath)
+	if e, ok := m.info[oldName]; ok {
+		delete(m.info, oldName)
+		m.info[newName] = e
+		m.saveInfoLocked()
+	}
+	return nil
 }
 
-// SpaceInfo returns the free and total bytes of the filesystem holding the
-// image library.
-func (m *Manager) SpaceInfo() (free uint64, total uint64, err error) {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(m.Dir, &stat); err != nil {
-		return 0, 0, err
-	}
-	blockSize := uint64(stat.Bsize)
-	return stat.Bavail * blockSize, stat.Blocks * blockSize, nil
+/* ---- HTTP handlers ---- */
+
+func respond(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
 }
 
-/*
-	HTTP handlers
-*/
+func fail(w http.ResponseWriter, what string, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, ErrNotFound) {
+		status = http.StatusNotFound
+	}
+	http.Error(w, what+err.Error(), status)
+}
 
-// HandleList responds with the stored images plus library disk-space info.
-// GET only.
+// HandleList responds with the stored images, the unfinished uploads and the
+// disk space. GET only.
 func (m *Manager) HandleList(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -217,64 +291,8 @@ func (m *Manager) HandleList(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to list images: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	free, total, _ := m.SpaceInfo()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"isos":    entries,
-		"free_b":  free,
-		"total_b": total,
-	})
-}
-
-// HandleUpload accepts a multipart POST upload of one or more image files
-// under the form field "files".  The request body is streamed straight to the
-// library directory, so image size is only limited by the available disk
-// space, not by RAM.
-func (m *Manager) HandleUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	mr, err := r.MultipartReader()
-	if err != nil {
-		http.Error(w, "Failed to parse upload: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	uploaded := []string{}
-	for {
-		part, err := mr.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			http.Error(w, "Failed to read upload: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		if part.FormName() != "files" || part.FileName() == "" {
-			part.Close()
-			continue
-		}
-		name := filepath.Base(part.FileName())
-		if _, err := m.SaveStream(name, part); err != nil {
-			part.Close()
-			http.Error(w, "Failed to save "+name+": "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		part.Close()
-		uploaded = append(uploaded, name)
-	}
-
-	if len(uploaded) == 0 {
-		http.Error(w, "No image files provided (only .iso and .img are accepted)", http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"status":   "ok",
-		"uploaded": uploaded,
-	})
+	free, total, _ := diskSpace(m.dir)
+	respond(w, map[string]any{"isos": entries, "uploads": m.Uploads(), "free_b": free, "total_b": total})
 }
 
 // HandleDelete removes the image given by the "name" query parameter.
@@ -284,17 +302,20 @@ func (m *Manager) HandleDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	name := r.URL.Query().Get("name")
-	if name == "" {
-		http.Error(w, "Missing name parameter", http.StatusBadRequest)
+	if err := m.Delete(r.URL.Query().Get("name")); err != nil {
+		fail(w, "Failed to delete: ", err)
 		return
 	}
-	if err := m.Delete(name); err != nil {
-		http.Error(w, "Failed to delete: "+err.Error(), http.StatusInternalServerError)
+	respond(w, map[string]string{"status": "ok"})
+}
+
+// HandleDeleteUpload forgets an unfinished upload, also one that is running.
+func (m *Manager) HandleDeleteUpload(w http.ResponseWriter, r *http.Request) {
+	if err := m.DeleteUpload(r.PathValue("id")); err != nil {
+		fail(w, "", err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // HandleRename renames an image.  POST with JSON body {"name":"...","new_name":"..."}.
@@ -311,33 +332,23 @@ func (m *Manager) HandleRename(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	if req.Name == "" || req.NewName == "" {
-		http.Error(w, "Missing name or new_name", http.StatusBadRequest)
-		return
-	}
 	if err := m.Rename(req.Name, req.NewName); err != nil {
-		http.Error(w, "Failed to rename: "+err.Error(), http.StatusInternalServerError)
+		fail(w, "Failed to rename: ", err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	respond(w, map[string]string{"status": "ok"})
 }
 
 // HandleDownload serves the image given by the "name" query parameter as an
 // HTTP download.  GET only.
 func (m *Manager) HandleDownload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	name := r.URL.Query().Get("name")
-	if name == "" {
-		http.Error(w, "Missing name parameter", http.StatusBadRequest)
-		return
-	}
-	fullPath, err := m.GetPath(name)
+	fullPath, err := m.GetPath(r.URL.Query().Get("name"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		fail(w, "", err)
 		return
 	}
 	f, err := os.Open(fullPath)

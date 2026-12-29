@@ -1,30 +1,24 @@
 package auth
 
 /*
-	auth - single admin password + login sessions
+	auth - users, logins and the permission check of every request
 
-	Login issues a random session token (32 bytes from crypto/rand) in the
+	A login issues a random token (32 bytes from crypto/rand) in the
 	dezkvm_auth cookie. The server keeps only the SHA-256 of each token, with
-	its expiry, in memory and in the "auth_sessions" bucket, so sessions
-	survive a dezkvmd restart and a leaked database cannot be replayed as a
-	cookie. Logout and password changes revoke sessions server side.
-
-	The admin password is stored as a bcrypt hash ("password_hash"). Older
-	installs kept it in plaintext under "password"; it is hashed and the
-	plaintext deleted when the manager starts.
+	its user and expiry, in memory and in the settings file, so logins survive
+	a restart and a leaked settings file cannot be replayed as a cookie. Logout
+	and password changes end logins on the server.
 */
 
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"sort"
-	"strconv"
 	"sync"
 	"time"
 
@@ -41,62 +35,91 @@ type Options struct {
 	Log LogFunc
 }
 
-// AuthManager handles authentication.
+// login is one signed-in browser.
+type login struct {
+	User    string    `json:"user"`
+	Expires time.Time `json:"expires"`
+}
+
+// AuthManager handles users, logins and permissions.
 type AuthManager struct {
 	db  *db.DB
 	log LogFunc
 
-	mu       sync.Mutex
-	sessions map[string]time.Time // sha256(token) hex -> expiry
+	mu      sync.Mutex
+	users   map[string]*User       // entries are replaced, never changed
+	logins  map[string]login       // sha256(token) hex -> login
+	tokens  map[string]*Token      // by ID, entries are replaced, never changed
+	follows map[*followed]struct{} // what is open now
 
-	verifyMu sync.Mutex // one bcrypt comparison at a time (CPU, brute force)
+	verifyMu sync.Mutex // one bcrypt comparison at a time, they need the CPU
+	limit    limiter
 
-	now          func() time.Time // swappable in tests
-	failureDelay time.Duration
+	now func() time.Time // swappable in tests
 }
 
 const (
-	authBucket    = "auth"
-	sessionBucket = "auth_sessions"
-	passHashKey   = "password_hash"
-	legacyPassKey = "password" // plaintext, pre-hashing installs
+	// LoginBucket holds the logins. It never goes into a backup.
+	LoginBucket = "logins"
 
 	// CookieName is the session cookie.
 	CookieName = "dezkvm_auth"
 	// SessionTTL is how long a login lasts.
 	SessionTTL = 24 * time.Hour
-	// maxSessions bounds the stored sessions; the oldest are dropped.
+	// maxSessions bounds the stored logins; the oldest are dropped.
 	maxSessions = 64
 
 	bcryptCost = bcrypt.DefaultCost
 )
 
-// ErrPasswordTooLong is returned for passwords bcrypt cannot hash.
-var ErrPasswordTooLong = errors.New("password must be at most 72 bytes")
+// ErrWrongPassword is returned for a wrong user name or password.
+var ErrWrongPassword = errors.New("wrong user name or password")
 
-// NewAuthManager creates a new AuthManager with an existing DB instance.
+// ErrWrongOwnPassword is returned when the user was asked for the own password
+// again and it was wrong.
+var ErrWrongOwnPassword = errors.New("the password is wrong")
+
+// NewAuthManager loads the users and logins.
 func NewAuthManager(opt Options) (*AuthManager, error) {
 	if opt.DB == nil {
 		return nil, errors.New("DB instance is required")
 	}
-	// Ensure buckets exist
-	for _, bucket := range []string{authBucket, sessionBucket} {
-		if err := opt.DB.NewBucket(bucket); err != nil {
-			return nil, err
-		}
+	a := &AuthManager{db: opt.DB, log: opt.Log, now: time.Now, follows: map[*followed]struct{}{}}
+	if err := a.Reload(); err != nil {
+		return nil, err
 	}
-	a := &AuthManager{
-		db:           opt.DB,
-		log:          opt.Log,
-		sessions:     map[string]time.Time{},
-		now:          time.Now,
-		failureDelay: time.Second,
-	}
-	if err := a.migrateLegacyPassword(); err != nil {
-		a.logf("Auth: could not hash the stored plaintext password: %v", err)
-	}
-	a.loadSessions()
 	return a, nil
+}
+
+// Reload reads users, logins and access tokens again, after a backup was restored.
+func (a *AuthManager) Reload() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.loadUsersLocked(); err != nil {
+		return err
+	}
+	a.logins = map[string]login{}
+	var stale []string
+	err := a.db.Each(LoginBucket, func(key string, value json.RawMessage) error {
+		var l login
+		if json.Unmarshal(value, &l) != nil || !l.Expires.After(a.now()) || a.users[l.User] == nil {
+			stale = append(stale, key)
+			return nil
+		}
+		a.logins[key] = l
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := a.db.Delete(LoginBucket, stale...); err != nil {
+		return err
+	}
+	if err := a.loadTokensLocked(); err != nil {
+		return err
+	}
+	a.recheckLocked()
+	return nil
 }
 
 func (a *AuthManager) logf(format string, v ...interface{}) {
@@ -107,114 +130,67 @@ func (a *AuthManager) logf(format string, v ...interface{}) {
 
 /* ------------------------------------------------------------ password */
 
-// migrateLegacyPassword replaces a plaintext password with its hash.
-func (a *AuthManager) migrateLegacyPassword() error {
-	legacy, err := a.db.Read(authBucket, legacyPassKey)
-	if err != nil || legacy == nil {
-		return err
-	}
-	if hash, _ := a.db.Read(authBucket, passHashKey); hash != nil {
-		// Already migrated; drop the stale plaintext copy
-		return a.db.Delete(authBucket, legacyPassKey)
-	}
-	if err := a.writePasswordHash(string(legacy)); err != nil {
-		return err
-	}
-	a.logf("Auth: stored password migrated to a bcrypt hash")
-	return nil
-}
+// unknownUserHash is compared against when the user does not exist, so the
+// answer takes as long as for an existing one.
+var unknownUserHash = sync.OnceValue(func() []byte {
+	hash, _ := bcrypt.GenerateFromPassword([]byte("no such user"), bcryptCost)
+	return hash
+})
 
-// writePasswordHash stores the hash of password and removes any plaintext.
-func (a *AuthManager) writePasswordHash(password string) error {
-	if len(password) > 72 {
-		return ErrPasswordTooLong
+// verify checks a password against a user, nil for an unknown one. It returns
+// ErrWrongPassword, or *TooManyTries without checking anything.
+func (a *AuthManager) verify(r *http.Request, u *User, password string) error {
+	address := addressOf(r)
+	if wait := a.limit.begin(address, a.now()); wait > 0 {
+		return &TooManyTries{Wait: wait}
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
-	if err != nil {
-		return err
+	hash := unknownUserHash()
+	if u != nil {
+		hash = []byte(u.Password)
 	}
-	if err := a.db.Write(authBucket, passHashKey, hash); err != nil {
-		return err
-	}
-	return a.db.Delete(authBucket, legacyPassKey)
-}
-
-// SetPassword sets the password (overwrites any existing) and ends every
-// session.
-func (a *AuthManager) SetPassword(password string) error {
-	if password == "" {
-		return errors.New("password must not be empty")
-	}
-	if err := a.writePasswordHash(password); err != nil {
-		return err
-	}
-	a.RevokeAllSessions()
-	return nil
-}
-
-// ChangePassword changes password if oldpassword matches.
-func (a *AuthManager) ChangePassword(oldPassword, newPassword string) error {
-	ok, err := a.ValidatePassword(oldPassword)
-	if err != nil {
-		return err
-	}
+	a.verifyMu.Lock()
+	ok := bcrypt.CompareHashAndPassword(hash, []byte(password)) == nil && u != nil
+	a.verifyMu.Unlock()
 	if !ok {
-		return errors.New("old password incorrect")
+		a.logf("Auth: wrong password from %s", r.RemoteAddr)
+		return ErrWrongPassword
 	}
-	return a.SetPassword(newPassword)
-}
-
-// ResetPassword removes the password and ends every session.
-func (a *AuthManager) ResetPassword() error {
-	if err := a.db.Delete(authBucket, passHashKey); err != nil {
-		return err
-	}
-	if err := a.db.Delete(authBucket, legacyPassKey); err != nil {
-		return err
-	}
-	a.RevokeAllSessions()
+	a.limit.right(address)
 	return nil
 }
 
-// ValidatePassword checks password against the stored admin password.
-// Wrong passwords return after a delay, to slow down guessing.
-func (a *AuthManager) ValidatePassword(password string) (bool, error) {
-	ok, err := a.checkPassword(password)
-	if err == nil && !ok && a.failureDelay > 0 {
-		time.Sleep(a.failureDelay)
+// ConfirmPassword checks the password of the user who sent the request, for
+// actions that ask for it again. It returns ErrWrongOwnPassword or
+// *TooManyTries.
+func (a *AuthManager) ConfirmPassword(r *http.Request, password string) error {
+	u := a.UserOf(r)
+	if u == nil {
+		return errors.New("not logged in")
 	}
-	return ok, err
+	err := a.verify(r, u, password)
+	if errors.Is(err, ErrWrongPassword) {
+		return ErrWrongOwnPassword
+	}
+	return err
 }
 
-func (a *AuthManager) checkPassword(password string) (bool, error) {
-	if password == "" {
-		return false, nil
+// ChangePassword changes the password of the user who sent the request and
+// ends all other logins of that user.
+func (a *AuthManager) ChangePassword(r *http.Request, oldPassword, newPassword string) error {
+	u := a.UserOf(r)
+	if u == nil {
+		return errors.New("not logged in")
 	}
-	hash, err := a.db.Read(authBucket, passHashKey)
-	if err != nil {
-		return false, err
+	if err := CheckPassword(newPassword); err != nil {
+		return err
 	}
-	if hash != nil {
-		a.verifyMu.Lock()
-		defer a.verifyMu.Unlock()
-		return bcrypt.CompareHashAndPassword(hash, []byte(password)) == nil, nil
+	if err := a.ConfirmPassword(r, oldPassword); err != nil {
+		return err
 	}
-
-	// Not migrated yet (migration failed at start): compare the plaintext
-	legacy, err := a.db.Read(authBucket, legacyPassKey)
-	if err != nil || legacy == nil {
-		return false, err
-	}
-	if subtle.ConstantTimeCompare(legacy, []byte(password)) != 1 {
-		return false, nil
-	}
-	if err := a.writePasswordHash(password); err != nil {
-		a.logf("Auth: could not hash the stored plaintext password: %v", err)
-	}
-	return true, nil
+	return a.storePassword(u.ID, newPassword, tokenOf(r))
 }
 
-/* ------------------------------------------------------------ sessions */
+/* -------------------------------------------------------------- logins */
 
 func hashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
@@ -229,138 +205,123 @@ func newToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// loadSessions restores the unexpired sessions from the database.
-func (a *AuthManager) loadSessions() {
-	now := a.now()
-	var expired []string
-	a.db.List(sessionBucket, func(key, value []byte) error {
-		unix, err := strconv.ParseInt(string(value), 10, 64)
-		expiry := time.Unix(unix, 0)
-		if err != nil || !expiry.After(now) {
-			expired = append(expired, string(key))
-			return nil
-		}
-		a.sessions[string(key)] = expiry
-		return nil
-	})
-	for _, key := range expired {
-		a.db.Delete(sessionBucket, key)
-	}
-}
-
-// createSession stores a new session and returns its token.
-func (a *AuthManager) createSession() (string, time.Time, error) {
+// createLogin stores a new login and returns its token.
+func (a *AuthManager) createLogin(userID string) (string, error) {
 	token, err := newToken()
 	if err != nil {
-		return "", time.Time{}, err
+		return "", err
 	}
 	key := hashToken(token)
-	expiry := a.now().Add(SessionTTL)
+	l := login{User: userID, Expires: a.now().Add(SessionTTL)}
 
-	a.mu.Lock()
-	a.pruneLocked()
-	a.sessions[key] = expiry
-	a.mu.Unlock()
-
-	if err := a.db.Write(sessionBucket, key, []byte(strconv.FormatInt(expiry.Unix(), 10))); err != nil {
-		a.logf("Auth: could not persist session: %v", err)
-	}
-	return token, expiry, nil
-}
-
-// pruneLocked drops expired sessions, and the oldest ones beyond
-// maxSessions - 1 to make room for a new one. Caller holds a.mu.
-func (a *AuthManager) pruneLocked() {
-	now := a.now()
-	for key, expiry := range a.sessions {
-		if !expiry.After(now) {
-			delete(a.sessions, key)
-			a.db.Delete(sessionBucket, key)
-		}
-	}
-	if len(a.sessions) < maxSessions {
-		return
-	}
-	keys := make([]string, 0, len(a.sessions))
-	for key := range a.sessions {
-		keys = append(keys, key)
-	}
-	sort.Slice(keys, func(i, j int) bool { return a.sessions[keys[i]].Before(a.sessions[keys[j]]) })
-	for _, key := range keys[:len(keys)-maxSessions+1] {
-		delete(a.sessions, key)
-		a.db.Delete(sessionBucket, key)
-	}
-}
-
-// sessionValid reports whether token belongs to an unexpired session.
-func (a *AuthManager) sessionValid(token string) bool {
-	if token == "" || len(token) > 128 {
-		return false
-	}
-	key := hashToken(token)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	expiry, ok := a.sessions[key]
-	if !ok {
-		return false
+	a.pruneLocked()
+	a.logins[key] = l
+	if err := a.db.Put(LoginBucket, key, l); err != nil {
+		a.logf("Auth: could not store the login: %v", err)
 	}
-	if !expiry.After(a.now()) {
-		delete(a.sessions, key)
-		a.db.Delete(sessionBucket, key)
-		return false
-	}
-	return true
+	return token, nil
 }
 
-func (a *AuthManager) revokeSession(token string) {
+// dropLocked ends logins by their key. Caller holds a.mu.
+func (a *AuthManager) dropLocked(keys ...string) {
+	for _, key := range keys {
+		delete(a.logins, key)
+	}
+	if err := a.db.Delete(LoginBucket, keys...); err != nil {
+		a.logf("Auth: could not remove a login: %v", err)
+	}
+	if len(keys) > 0 {
+		a.recheckLocked()
+	}
+}
+
+// pruneLocked drops expired logins, and the oldest ones beyond
+// maxSessions - 1 to make room for a new one. Caller holds a.mu.
+func (a *AuthManager) pruneLocked() {
+	var drop, keep []string
+	for key, l := range a.logins {
+		if l.Expires.After(a.now()) {
+			keep = append(keep, key)
+		} else {
+			drop = append(drop, key)
+		}
+	}
+	if extra := len(keep) - maxSessions + 1; extra > 0 {
+		sort.Slice(keep, func(i, j int) bool {
+			return a.logins[keep[i]].Expires.Before(a.logins[keep[j]].Expires)
+		})
+		drop = append(drop, keep[:extra]...)
+	}
+	a.dropLocked(drop...)
+}
+
+// revokeLoginsLocked ends the logins of a user, except the one with the token
+// keep. Caller holds a.mu.
+func (a *AuthManager) revokeLoginsLocked(userID, keep string) {
+	keepKey := hashToken(keep)
+	var drop []string
+	for key, l := range a.logins {
+		if l.User == userID && key != keepKey {
+			drop = append(drop, key)
+		}
+	}
+	a.dropLocked(drop...)
+}
+
+func (a *AuthManager) revokeToken(token string) {
 	if token == "" {
 		return
 	}
-	key := hashToken(token)
 	a.mu.Lock()
-	delete(a.sessions, key)
-	a.mu.Unlock()
-	a.db.Delete(sessionBucket, key)
-}
-
-// RevokeAllSessions logs every browser out.
-func (a *AuthManager) RevokeAllSessions() {
-	a.mu.Lock()
-	keys := make([]string, 0, len(a.sessions))
-	for key := range a.sessions {
-		keys = append(keys, key)
-	}
-	a.sessions = map[string]time.Time{}
-	a.mu.Unlock()
-	// Includes sessions written by another process (e.g. -mode=setpw)
-	a.db.List(sessionBucket, func(key, _ []byte) error {
-		keys = append(keys, string(key))
-		return nil
-	})
-	for _, key := range keys {
-		a.db.Delete(sessionBucket, key)
-	}
+	defer a.mu.Unlock()
+	a.dropLocked(hashToken(token))
 }
 
 /* ---------------------------------------------------------------- HTTP */
 
-// UserIsLoggedIn checks the session cookie of the request.
-func (a *AuthManager) UserIsLoggedIn(r *http.Request) bool {
+func tokenOf(r *http.Request) string {
 	cookie, err := r.Cookie(CookieName)
-	return err == nil && a.sessionValid(cookie.Value)
+	if err != nil || len(cookie.Value) > 128 {
+		return ""
+	}
+	return cookie.Value
 }
 
-// HandleFunc wraps an http.HandlerFunc with auth check.
-func (a *AuthManager) HandleFunc(pattern string, handler http.HandlerFunc, mux *http.ServeMux) {
-	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		if a.UserIsLoggedIn(r) {
-			handler(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
-	})
+// LoginOf names the login that sent the request, without giving away its
+// cookie. It is empty without one, and says nothing about whether the login is
+// still valid.
+func (a *AuthManager) LoginOf(r *http.Request) string {
+	if token := tokenOf(r); token != "" {
+		return hashToken(token)
+	}
+	return ""
+}
+
+// UserOf returns the user who sent the request, nil if not logged in.
+func (a *AuthManager) UserOf(r *http.Request) *User {
+	return a.UserOfLogin(a.LoginOf(r))
+}
+
+// UserOfLogin returns the user of a login from LoginOf, nil once it has ended.
+func (a *AuthManager) UserOfLogin(key string) *User {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	l, ok := a.logins[key]
+	if !ok {
+		return nil
+	}
+	if !l.Expires.After(a.now()) {
+		a.dropLocked(key)
+		return nil
+	}
+	return a.users[l.User]
+}
+
+// UserIsLoggedIn checks the session cookie of the request.
+func (a *AuthManager) UserIsLoggedIn(r *http.Request) bool {
+	return a.UserOf(r) != nil
 }
 
 func sessionCookie(r *http.Request, value string, maxAge int) *http.Cookie {
@@ -370,36 +331,20 @@ func sessionCookie(r *http.Request, value string, maxAge int) *http.Cookie {
 		Path:     "/",
 		MaxAge:   maxAge,
 		HttpOnly: true,
-		// dezkvmd serves HTTPS; plain HTTP (tests) cannot store Secure cookies
-		Secure: r.TLS != nil,
+		// Browsers refuse Secure cookies over plain HTTP. The scheme is set
+		// when a reverse proxy says that the browser uses HTTPS.
+		Secure: r.TLS != nil || r.URL.Scheme == "https",
 		// Not sent with cross-site requests: blocks CSRF and cross-site
 		// websocket hijacking of the HID / audio / terminal sockets
 		SameSite: http.SameSiteLaxMode,
 	}
 }
 
-// LoginUser starts a session if the password is correct.
-func (a *AuthManager) LoginUser(w http.ResponseWriter, r *http.Request) error {
-	var req struct {
-		Password string `json:"password"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
-		return err
-	}
-	ok, err := a.ValidatePassword(req.Password)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		a.logf("Auth: failed login from %s", r.RemoteAddr)
-		return errors.New("unauthorized")
-	}
-
-	// A previous session of this browser is replaced
-	if old, err := r.Cookie(CookieName); err == nil {
-		a.revokeSession(old.Value)
-	}
-	token, _, err := a.createSession()
+// signIn starts a login for the user and sends its cookie.
+func (a *AuthManager) signIn(w http.ResponseWriter, r *http.Request, u *User) error {
+	// A previous login of this browser is replaced
+	a.revokeToken(tokenOf(r))
+	token, err := a.createLogin(u.ID)
 	if err != nil {
 		return err
 	}
@@ -407,18 +352,28 @@ func (a *AuthManager) LoginUser(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// LogoutUser ends the session of the request and clears its cookie.
-func (a *AuthManager) LogoutUser(w http.ResponseWriter, r *http.Request) error {
-	if cookie, err := r.Cookie(CookieName); err == nil {
-		a.revokeSession(cookie.Value)
+// LoginUser starts a login if user name and password are correct. Otherwise it
+// returns ErrWrongPassword, or *TooManyTries after too many wrong ones.
+func (a *AuthManager) LoginUser(w http.ResponseWriter, r *http.Request) error {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
 	}
-	http.SetCookie(w, sessionCookie(r, "", -1))
-	return nil
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		return errors.New("invalid request")
+	}
+	a.mu.Lock()
+	u := a.userByNameLocked(req.Username)
+	a.mu.Unlock()
+	if err := a.verify(r, u, req.Password); err != nil {
+		return err
+	}
+	return a.signIn(w, r, u)
 }
 
-// Close is kept for backward compatibility but does not close the shared DB.
-// The DB should be closed at the parent scope level.
-func (a *AuthManager) Close() error {
-	// DB is shared, don't close it here
+// LogoutUser ends the login of the request and clears its cookie.
+func (a *AuthManager) LogoutUser(w http.ResponseWriter, r *http.Request) error {
+	a.revokeToken(tokenOf(r))
+	http.SetCookie(w, sessionCookie(r, "", -1))
 	return nil
 }

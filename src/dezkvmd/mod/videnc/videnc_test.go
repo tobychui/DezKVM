@@ -335,7 +335,14 @@ func TestRKMPPSurvivesCorruptFrames(t *testing.T) {
 	if !rkmppHWDecode {
 		t.Skip("no hardware JPEG decode")
 	}
-	enc, err := New(Config{Backend: BackendRockchipMPP, Width: 320, Height: 240, FPS: 10, BitrateKbps: 500})
+	runCorruptFrames(t, BackendRockchipMPP)
+}
+
+// runCorruptFrames feeds corrupt frames between good ones through backend
+// and checks that all good frames are encoded.
+func runCorruptFrames(t *testing.T, backend Backend) {
+	t.Helper()
+	enc, err := New(Config{Backend: backend, Width: 320, Height: 240, FPS: 10, BitrateKbps: 500})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +378,7 @@ func TestRKMPPSurvivesCorruptFrames(t *testing.T) {
 // producing output: the first process swallows its input, the restarted one
 // echoes it. The output stream must resume without the caller noticing.
 func TestEncoderWatchdogRestartsStalledProcess(t *testing.T) {
-	marker := filepath.Join(t.TempDir(), "started-once")
+	marker := filepath.ToSlash(filepath.Join(t.TempDir(), "started-once"))                             // sh on Windows drops backslashes
 	script := "if [ -e " + marker + " ]; then exec cat; else touch " + marker + "; cat >/dev/null; fi" // keeps stdout open, like a hung ffmpeg
 	enc := newFFmpegEncoderBin("stall test", "sh", []string{"-c", script})
 	if err := enc.Start(); err != nil {
@@ -409,6 +416,35 @@ func TestEncoderWatchdogRestartsStalledProcess(t *testing.T) {
 		}
 	case <-time.After(stallTimeout + 3*time.Second):
 		t.Fatal("watchdog did not restart the stalled process")
+	}
+}
+
+// The capture card may be unplugged for a while. The first frames after that
+// must not look like a stall, or every replug costs an encoder restart.
+func TestEncoderWatchdogIgnoresPauses(t *testing.T) {
+	enc := newFFmpegEncoderBin("pause test", "sh", []string{"-c", "while read l; do sleep 1; echo $l; done"})
+	if err := enc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	go io.Copy(io.Discard, enc.Output())
+
+	write := func() {
+		if err := enc.WriteFrame([]byte("frame\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := enc.proc
+	write()
+	time.Sleep(stallTimeout + time.Second)
+	for range 8 { // longer than the watchdog's interval, shorter than the answer
+		write()
+		time.Sleep(100 * time.Millisecond)
+	}
+	enc.mu.Lock()
+	defer enc.mu.Unlock()
+	if enc.proc != first {
+		t.Fatal("the encoder was restarted after a pause")
 	}
 }
 
